@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch KoSIT validator configuration bundle
+        run: |
+          curl -sSLo /tmp/vc.zip \
+            https://github.com/itplr-kosit/validator-configuration-xrechnung/releases/download/v2026-01-31/validator-configuration-xrechnung_v2026-01-31.zip
+          mkdir -p ref-validator-config-bundle
+          cd ref-validator-config-bundle && unzip -o -q /tmp/vc.zip && cd ..
+
+      - name: Clone KoSIT visualization & testsuite
+        run: |
+          git clone --depth 1 https://github.com/itplr-kosit/xrechnung-visualization.git ref-xrechnung-visualization
+          git clone --depth 1 https://github.com/itplr-kosit/xrechnung-testsuite.git ref-xrechnung-testsuite
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Vendor resources
+        run: python3 scripts/vendor_resources.py
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[dev]'
+
+      - name: Test
+        run: pytest

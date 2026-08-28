@@ -1,0 +1,169 @@
+"""Kommandozeilen-Interface."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .engine import ValidationEngine
+from .gobd import ArchiveStore
+from .indexer import extract_business
+from .viewer import HtmlRenderer
+
+
+def _add_validate(p):
+    p.add_argument("files", nargs="+", help="XML-Dateien (UBL/CII)")
+    p.add_argument("--json", action="store_true", help="Maschinenlesbaren Report ausgeben")
+
+
+def _cmd_validate(args) -> int:
+    engine = ValidationEngine()
+    rc = 0
+    reports = []
+    for f in args.files:
+        res = engine.validate_file(f)
+        reports.append(res.to_dict())
+        if not res.valid:
+            rc = 1
+        if not args.json:
+            status = "OK" if res.valid else "FEHLER"
+            print(f"[{status}] {f}  ({res.scenario or 'kein Profil'}, {res.duration_ms} ms)")
+            for fd in res.findings:
+                if fd.severity in ("error", "fatal"):
+                    rule = f" [{fd.rule_id}]" if fd.rule_id else ""
+                    print(f"    ✗{rule} {fd.text[:180]}")
+            warns = [fd for fd in res.findings if fd.severity == "warning"]
+            if warns:
+                print(f"    ({len(warns)} Warnung(en))")
+    if args.json:
+        print(json.dumps(reports, ensure_ascii=False, indent=2))
+    return rc
+
+
+def _add_archive(p):
+    p.add_argument("--root", required=True, help="Archiv-Verzeichnis")
+    sub = p.add_subparsers(dest="op", required=True)
+
+    put = sub.add_parser("put", help="Rechnung(en) archivieren")
+    put.add_argument("files", nargs="+")
+
+    ls = sub.add_parser("list", help="Archiv-Einträge anzeigen")
+    ls.add_argument("--buyer"); ls.add_argument("--supplier")
+    ls.add_argument("--invalid", action="store_true")
+    ls.add_argument("--from", dest="date_from"); ls.add_argument("--to", dest="date_to")
+    ls.add_argument("--min-total", type=float); ls.add_argument("--currency")
+
+    sub.add_parser("verify", help="Hash-Chain prüfen")
+    sub.add_parser("audit", help="Prüfungs-Bundle exportieren (chain-report + blobs)")
+
+    q = sub.add_parser("query", help="Strukturdaten-Abfrage (Aggregation)")
+    q.add_argument("field", help="Feld, z. B. tax_amount, total_amount, net_amount")
+    q.add_argument("--by", default="supplier_name", help="Gruppierungsfeld")
+    q.add_argument("--supplier"); q.add_argument("--from", dest="date_from"); q.add_argument("--to", dest="date_to")
+    q.add_argument("--currency")
+
+
+def _cmd_archive(args) -> int:
+    store = ArchiveStore(args.root)
+    engine = ValidationEngine()
+    renderer = None
+
+    if args.op == "put":
+        count = 0
+        for f in args.files:
+            data = Path(f).read_bytes()
+            res = engine.validate_bytes(data, source=f)
+            biz = extract_business(data)
+            try:
+                renderer = renderer or HtmlRenderer()
+                entry = store.store(data, res, business=biz, filename=Path(f).name, render_view=True, engine=renderer)
+            except FileNotFoundError:
+                entry = store.store(data, res, business=biz, filename=Path(f).name, render_view=False, engine=None)
+            view = entry.business.get("view", "-") if entry.business else "-"
+            print(f"archiviert {entry.doc_id} ({entry.sha256[:12]}…) valid={entry.valid} view={view}")
+            count += 1
+        print(f"{count} Dokument(e) verarbeitet.")
+        return 0
+
+    if args.op == "list":
+        entries = store.query(
+            buyer=args.buyer,
+            supplier=args.supplier,
+            valid=(False if args.invalid else None),
+            date_from=args.date_from,
+            date_to=args.date_to,
+            min_total=args.min_total,
+            currency=args.currency,
+        )
+        for e in entries:
+            b = e.business or {}
+            print(
+                f"{e.doc_id}  {b.get('issue_date', '????-??-??')}  "
+                f"{(b.get('supplier_name') or '?')[:28]:28}  "
+                f"{(b.get('buyer_name') or '?')[:24]:24}  "
+                f"{b.get('total_amount', '?'):>12} {b.get('currency', ''):3}  "
+                f"{'OK' if e.valid else 'FEHLER'}  {(b.get('view') or '')}"
+            )
+        print(f"-- {len(entries)} Eintrag/Einträge")
+        return 0
+
+    if args.op == "verify":
+        ok, err = store.verify_chain()
+        print("Chain OK" if ok else f"CHAIN FEHLER: {err}")
+        return 0 if ok else 1
+
+    if args.op == "audit":
+        out = store.export_audit_bundle(Path(args.root) / "audit-bundle")
+        print(f"Prüfungs-Bundle: {out}")
+        return 0
+
+    if args.op == "query":
+        entries = store.query(supplier=args.supplier, date_from=args.date_from, date_to=args.date_to)
+        groups: dict[str, float] = {}
+        counts: dict[str, int] = {}
+        for e in entries:
+            key = (e.business or {}).get(args.by) or "?"
+            val = (e.business or {}).get(args.field)
+            if isinstance(val, (int, float)):
+                groups[key] = groups.get(key, 0.0) + float(val)
+                counts[key] = counts.get(key, 0) + 1
+        for key in sorted(groups, key=lambda k: -groups[k]):
+            print(f"{key[:40]:40} n={counts[key]:<4} {args.field}={groups[key]:.2f}")
+        return 0
+
+    return 2
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="eah", description="E-Rechnungs-Archiv-Hub (XRechnung/EN16931)")
+    ap.add_argument("--version", action="version", version="%(prog)s 0.1.0")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    v = sub.add_parser("validate", help="Nur validieren")
+    _add_validate(v)
+    v.set_defaults(func=_cmd_validate)
+
+    a = sub.add_parser("archive", help="GoBD-Archiv betreiben")
+    _add_archive(a)
+    a.set_defaults(func=_cmd_archive)
+
+    web = sub.add_parser("serve", help="Web-UI starten")
+    web.add_argument("--root", required=True)
+    web.add_argument("--host", default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8731)
+    web.set_defaults(func=_cmd_serve)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+def _cmd_serve(args) -> int:
+    from .webui import run_server
+
+    run_server(args.root, args.host, args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

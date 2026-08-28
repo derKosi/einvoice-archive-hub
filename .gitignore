@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.DS_Store
+/archives/
+/data/*.html
+.openclaw-tmp/
+ref-*
+validator-config.zip

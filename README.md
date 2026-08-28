@@ -1,0 +1,97 @@
+# einvoice-archive-hub
+
+**XML-natives E-Rechnungsarchiv** für XRechnung / EN16931 — validiert nach der
+offiziellen KoSIT-Pipeline, archiviert mit GoBD-Hash-Chain, abfragbar über
+Strukturdaten und anzeigbar mit dem eingebetteten offiziellen
+XRechnung-Viewer.
+
+Die Kernthese: Ab der E-Rechnungspflicht (Ausstellungspflicht generell ab
+2028, Vorläuferstufen 2025/2027) geht das Finanzamt strukturiert gegen
+Archivdaten vor. Wer seine B2B-E-Rechnungen nur als PDF archiviert, verliert
+die maschinenlesbare Datenlage. Dieses Modul archiviert das **Original-XML**
+als primären Beweisträger — das PDF ist bei XRechnung ohnehin nicht Teil der
+Rechnung.
+
+## Was drin ist
+
+| Komponente | Beschreibung |
+|---|---|
+| **Validierungs-Engine** | Routing über CustomizationID/Guideline-ID (identisch zur KoSIT `scenarios.xml` v2026-01-31, XRechnung 3.0.2) → XSD-Validierung (lxml) → Schematron EN16931 + XRechnung (SaxonC-HE, XSLT 2.0, **kein Java nötig**) |
+| **Severity-Modell** | Muss-Regeln = Fehler, Soll-/Info-Regeln (`flag="warning"`/`"information"`) = Warnung — wie der KoSIT-Validator |
+| **GoBD-Archiv-Store** | Content-addressed Blobs (SHA-256), append-only JSONL-Index, **Tamper-evidente Hash-Chain** (Genesis → jeder Eintrag verknüpft den vorherigen), idempotente Aufnahme |
+| **Struktur-Index** | Extraktion von BT-Kernfeldern aus UBL *und* UN/CEFACT CII (Nummer, Datum, Lieferant, Käufer, Leitweg-ID, Netto/USt/Brutto, Währung) → abfragbar & aggregierbar |
+| **Viewer** | Offizieller KoSIT XRechnung-Viewer (Apache-2.0) als eingebettete HTML-Ansicht jedes archivierten Dokuments |
+| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit`, `serve` |
+| **Web-UI** | Stdlib-Server: Übersichtstabelle, Upload-API (`POST /api/ingest`), Viewer-Routing, Blob-Download |
+
+## Quickstart
+
+```bash
+python3 -m venv .venv && ./.venv/bin/pip install -e '.[dev]'
+
+# Referenz-Ressourcen vendor'n (einmalig; Quellen siehe NOTICE.md)
+python3 scripts/vendor_resources.py
+
+# Validieren
+./.venv/bin/eah validate data/kosuit-testsuite/01.01a-INVOICE_ubl.xml
+
+# Archivieren (validiert, extrahiert Strukturdaten, rendert Viewer-HTML)
+./.venv/bin/eah archive --root ./archives/demo put data/kosuit-testsuite/*.xml
+
+# Strukturdaten-Abfrage: USt-Summen je Lieferant
+./.venv/bin/eah archive --root ./archives/demo query tax_amount --by supplier_name
+
+# Integrität / Prüfungs-Bundle
+./.venv/bin/eah archive --root ./archives/demo verify
+./.venv/bin/eah archive --root ./archives/demo audit
+
+# Web-UI
+./.venv/bin/eah serve --root ./archives/demo --port 8731
+# -> http://127.0.0.1:8731  (Upload: POST /api/ingest mit XML-Body)
+
+# Tests
+./.venv/bin/python -m pytest
+```
+
+## Architektur
+
+```
+XML (UBL Invoice/CreditNote | UN/CEFACT CII)
+  │
+  ├─ specs.py      Routing: Root-NS + Spec-ID → Szenario (KoSIT-äquivalent)
+  ├─ engine.py     XSD (lxml) → Schematron-Kette (SaxonC): EN16931 → XRechnung
+  │                SVRL-Parsing → Findings (error/warning/fatal)
+  ├─ indexer.py    Strukturdaten: BT-Kernfelder → dict (UBL & CII)
+  ├─ gobd.py       Append-only Store: Blob(sha256) + Index-Hash-Chain + Audit-Bundle
+  ├─ viewer.py     UBL/CII → XR-Zwischenformat → HTML (offizieller KoSIT-Viewer)
+  └─ webui.py      HTTP: Übersicht, Ingest-API, Viewer, Blobs
+```
+
+## Warum SaxonC und nicht lxml fürs Schematron?
+
+Die KoSIT-Schematrons nutzen `queryBinding="xslt2"` — lxml beherrscht nur
+XSLT 1.0. Mit `saxonche` (SaxonC-HE 13, MPL-2.0) laufen die **originalen,
+unkompilierten KoSIT-Pipelines** im selben Python-Prozess, ohne JVM. Das
+macht das Modul als embeddbares White-Label-Bauteil für Fachsoftware
+praktikabel (ein `pip install`, keine Java-Installation beim Kunden).
+
+## Rechtliche Einordnung (bewusst nüchtern)
+
+- Die Hash-Chain beweist Integrität **ab Aufnahmezeit** und ersetzt keine
+  qualifizierten elektronischen Zeitstempel (RFC 3161 / eIDAS).
+- TR-ESOR-konforme Langzeitarchivierung (Evidence-Records, Kryptosuites)
+  ist Erweiterungsziel (siehe `ROADMAP.md`), kein Bestandteil von v0.1.
+- GoBD-Konformität entsteht aus dem Zusammenspiel von Unveränderbarkeit,
+  Verfahrensdokumentation und Nachverfolgbarkeit — dieses Modul liefert die
+  technischen Bausteine, keine Rechtsberatung.
+
+## Lizenzen
+
+Eigener Code: MIT (siehe `LICENSE`). Gebündelte offizielle Referenz-Artefakte
+(XSDs, Schematron-XSLTs, Viewer, Testdaten): EUPL-1.2 bzw. Apache-2.0 der
+Ursprungsprojekte — Details in `NOTICE.md`.
+
+## Status
+
+v0.1.0 — funktionsfähiger Vertical Slice, 13 Tests grün.
+Nächste Schritte: `ROADMAP.md`.
