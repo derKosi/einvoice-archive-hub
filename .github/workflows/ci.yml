@@ -14,7 +14,7 @@ jobs:
       - name: Fetch KoSIT validator configuration bundle
         run: |
           curl -sSLo /tmp/vc.zip \
-            https://github.com/itplr-kosit/validator-configuration-xrechnung/releases/download/v2026-01-31/validator-configuration-xrechnung_v2026-01-31.zip
+            https://github.com/itplr-kosit/validator-configuration-xrechnung/releases/download/v2026-01-31/xrechnung-3.0.2-validator-configuration-2026-01-31.zip
           mkdir -p ref-validator-config-bundle
           cd ref-validator-config-bundle && unzip -o -q /tmp/vc.zip && cd ..
 
