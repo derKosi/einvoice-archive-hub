@@ -8,12 +8,12 @@
 - [x] Offizieller XRechnung-Viewer eingebettet + Web-UI + Ingest-API
 - [x] CI (GitHub Actions)
 
-## v0.2 — Compliance-Tiefe
-- [ ] RFC 3161 Zeitstempel (TSA-Anbindung) pro archiviertem Dokument
+## v0.2 — Compliance-Tiefe (done)
+- [x] ZUGFeRD 2.x / Factur-X-Ingest: XML aus PDF/A-3 extrahieren, validieren, PDF als Leseträger mitspeichern
+- [x] RFC 3161 Zeitstempel (TSA-Anbindung, Default freetsa.org; Token-Ablage + Imprint-Prüfung)
+- [x] Verfahrensdokumentation automatisch generiert aus Store-Metadaten (`eah … vdoku`)
 - [ ] TR-ESOR ARS/Evidence-Records (X-ArchivE-Rechnung-Anlehnung)
-- [ ] Verfahrensdokumentations-Export (maschinell generiert aus Store-Metadaten)
 - [ ] Z7-Datenzugriff-Export (GDPdU-konformes CSV/DSC-Format)
-- [ ] ZUGFeRD 2.x (PDF/A-3-Container) annehmen, XML extrahieren, PDF beweiskräftig mitspeichern
 
 ## v0.3 — Connector-Layer (Hypothese aus dem Market Research)
 - [ ] Eingangsordner/E-Mail-Watchers (IMAP) als Ingest-Quellen

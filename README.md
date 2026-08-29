@@ -18,10 +18,13 @@ Rechnung.
 |---|---|
 | **Validierungs-Engine** | Routing über CustomizationID/Guideline-ID (identisch zur KoSIT `scenarios.xml` v2026-01-31, XRechnung 3.0.2) → XSD-Validierung (lxml) → Schematron EN16931 + XRechnung (SaxonC-HE, XSLT 2.0, **kein Java nötig**) |
 | **Severity-Modell** | Muss-Regeln = Fehler, Soll-/Info-Regeln (`flag="warning"`/`"information"`) = Warnung — wie der KoSIT-Validator |
+| **ZUGFeRD-Ingest** | PDF/A-3-Container annehmen: eingebettete E-Rechnungs-XML (factur-x.xml/u.ä.) extrahieren, durch die KoSIT-Pipeline validieren, PDF als Leseträger mitarchivieren |
+| **RFC-3161-Zeitstempel** | Opt-in je Dokument: TSA-Anfrage (Default: freetsa.org), Token wird in `timestamps/` abgelegt, Imprint-Abgleich gegen Dokument-Hash; Quote in der Verfahrensdoku |
+| **Auto-Verfahrensdokumentation** | `eah archive … vdoku`: GoBD-VD wird aus dem Live-Systemzustand generiert (Referenz-Ressourcen mit SHA-256, Integritätsstatus, Zeitraum, Zeitstempel-Quote) — nicht als leeres Formular |
 | **GoBD-Archiv-Store** | Content-addressed Blobs (SHA-256), append-only JSONL-Index, **Tamper-evidente Hash-Chain** (Genesis → jeder Eintrag verknüpft den vorherigen), idempotente Aufnahme |
 | **Struktur-Index** | Extraktion von BT-Kernfeldern aus UBL *und* UN/CEFACT CII (Nummer, Datum, Lieferant, Käufer, Leitweg-ID, Netto/USt/Brutto, Währung) → abfragbar & aggregierbar |
 | **Viewer** | Offizieller KoSIT XRechnung-Viewer (Apache-2.0) als eingebettete HTML-Ansicht jedes archivierten Dokuments |
-| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit`, `serve` |
+| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku`, `serve` |
 | **Web-UI** | Stdlib-Server: Übersichtstabelle, Upload-API (`POST /api/ingest`), Viewer-Routing, Blob-Download |
 
 ## Quickstart
@@ -37,6 +40,12 @@ python3 scripts/vendor_resources.py
 
 # Archivieren (validiert, extrahiert Strukturdaten, rendert Viewer-HTML)
 ./.venv/bin/eah archive --root ./archives/demo put data/kosuit-testsuite/*.xml
+
+# ZUGFeRD-PDF ingstieren + RFC-3161-Zeitstempel je Dokument
+./.venv/bin/eah archive --root ./archives/demo put --timestamp ./rechnung-zugferd.pdf
+
+# Verfahrensdokumentation (GoBD) aus dem Live-Systemzustand generieren
+./.venv/bin/eah archive --root ./archives/demo vdoku
 
 # Strukturdaten-Abfrage: USt-Summen je Lieferant
 ./.venv/bin/eah archive --root ./archives/demo query tax_amount --by supplier_name
@@ -93,5 +102,5 @@ Ursprungsprojekte — Details in `NOTICE.md`.
 
 ## Status
 
-v0.1.0 — funktionsfähiger Vertical Slice, 13 Tests grün.
+v0.2.0 — Vertical Slice + ZUGFeRD-Ingest, RFC-3161-Zeitstempel, Auto-Verfahrensdokumentation; 21 Tests grün.
 Nächste Schritte: `ROADMAP.md`.

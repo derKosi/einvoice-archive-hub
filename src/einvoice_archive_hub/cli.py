@@ -45,8 +45,9 @@ def _add_archive(p):
     p.add_argument("--root", required=True, help="Archiv-Verzeichnis")
     sub = p.add_subparsers(dest="op", required=True)
 
-    put = sub.add_parser("put", help="Rechnung(en) archivieren")
+    put = sub.add_parser("put", help="Rechnung(en) archivieren (XML oder ZUGFeRD-PDF)")
     put.add_argument("files", nargs="+")
+    put.add_argument("--timestamp", action="store_true", help="RFC-3161-Zeitstempel je Dokument anfordern (TSA)")
 
     ls = sub.add_parser("list", help="Archiv-Einträge anzeigen")
     ls.add_argument("--buyer"); ls.add_argument("--supplier")
@@ -56,6 +57,9 @@ def _add_archive(p):
 
     sub.add_parser("verify", help="Hash-Chain prüfen")
     sub.add_parser("audit", help="Prüfungs-Bundle exportieren (chain-report + blobs)")
+
+    vd = sub.add_parser("vdoku", help="Verfahrensdokumentation (GoBD) automatisch generieren")
+    vd.add_argument("--out", default=None, help="Ausgabepfad (Markdown); Default: <root>/verfahrensdokumentation.md")
 
     q = sub.add_parser("query", help="Strukturdaten-Abfrage (Aggregation)")
     q.add_argument("field", help="Feld, z. B. tax_amount, total_amount, net_amount")
@@ -73,15 +77,44 @@ def _cmd_archive(args) -> int:
         count = 0
         for f in args.files:
             data = Path(f).read_bytes()
+            # ZUGFeRD-PDF? -> XML extrahieren und beide Artefakte behandeln
+            pdf_meta = None
+            if f.lower().endswith(".pdf"):
+                from .zugferd import extract_from_pdf
+
+                zx = extract_from_pdf(data)
+                if not zx.has_xml:
+                    print(f"ÜBERSPRUNGEN {f}: {zx.errors[0] if zx.errors else 'keine XML im PDF'}")
+                    continue
+                pdf_meta = {"pdf_sha256": zx.pdf_sha256, "pdf_filename": Path(f).name}
+                data = zx.xml_bytes
+
             res = engine.validate_bytes(data, source=f)
             biz = extract_business(data)
+            if pdf_meta:
+                biz.update(pdf_meta)
+                pdf_path = Path(f)
+                pdf_blob = store.blobs / f"{pdf_meta['pdf_sha256']}.pdf"
+                if not pdf_blob.exists():
+                    import shutil
+
+                    shutil.copy2(pdf_path, pdf_blob)
+                biz["pdf_blob"] = f"blobs/{pdf_meta['pdf_sha256']}.pdf"
             try:
                 renderer = renderer or HtmlRenderer()
-                entry = store.store(data, res, business=biz, filename=Path(f).name, render_view=True, engine=renderer)
+                entry = store.store(
+                    data, res, business=biz, filename=Path(f).name,
+                    render_view=True, engine=renderer,
+                    timestamp=args.timestamp,
+                )
             except FileNotFoundError:
-                entry = store.store(data, res, business=biz, filename=Path(f).name, render_view=False, engine=None)
+                entry = store.store(
+                    data, res, business=biz, filename=Path(f).name,
+                    render_view=False, engine=None, timestamp=args.timestamp,
+                )
             view = entry.business.get("view", "-") if entry.business else "-"
-            print(f"archiviert {entry.doc_id} ({entry.sha256[:12]}…) valid={entry.valid} view={view}")
+            ts = entry.business.get("ts_time", "-") if entry.business else "-"
+            print(f"archiviert {entry.doc_id} ({entry.sha256[:12]}…) valid={entry.valid} view={view} ts={ts}")
             count += 1
         print(f"{count} Dokument(e) verarbeitet.")
         return 0
@@ -118,6 +151,18 @@ def _cmd_archive(args) -> int:
         print(f"Prüfungs-Bundle: {out}")
         return 0
 
+    if args.op == "vdoku":
+        from .verfahrensdoku import generate_verfahrensdoku
+
+        out_path = args.out or (Path(args.root) / "verfahrensdokumentation.md")
+        try:
+            renderer = HtmlRenderer()
+        except FileNotFoundError:
+            renderer = None
+        text = generate_verfahrensdoku(store, engine=engine, renderer=renderer, out_path=out_path)
+        print(f"Verfahrensdokumentation geschrieben: {out_path} ({len(text)} Zeichen)")
+        return 0
+
     if args.op == "query":
         entries = store.query(supplier=args.supplier, date_from=args.date_from, date_to=args.date_to)
         groups: dict[str, float] = {}
@@ -137,7 +182,7 @@ def _cmd_archive(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="eah", description="E-Rechnungs-Archiv-Hub (XRechnung/EN16931)")
-    ap.add_argument("--version", action="version", version="%(prog)s 0.1.0")
+    ap.add_argument("--version", action="version", version="%(prog)s 0.2.0")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     v = sub.add_parser("validate", help="Nur validieren")
