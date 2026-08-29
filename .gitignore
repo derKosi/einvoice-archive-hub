@@ -11,3 +11,4 @@ dist/
 .openclaw-tmp/
 ref-*
 validator-config.zip
+.openclaw/
