@@ -102,8 +102,8 @@ public sealed class ArchiveHubClient : IDisposable
     }
 
     /// <summary>Validate-only aus Datei (XML oder .pdf).</summary>
-    public Task<ValidationReport> ValidateFileAsync(string path, CancellationToken ct = default)
-        => ValidateAsync(await File.ReadAllBytesAsync(path, ct), Path.GetFileName(path), ct);
+    public async Task<ValidationReport> ValidateFileAsync(string path, CancellationToken ct = default)
+        => await ValidateAsync(await File.ReadAllBytesAsync(path, ct), Path.GetFileName(path), ct).ConfigureAwait(false);
 
     // ---------- Ingest ----------
 
@@ -127,8 +127,8 @@ public sealed class ArchiveHubClient : IDisposable
     }
 
     /// <summary>Ingest aus Datei (XML oder .pdf).</summary>
-    public Task<IngestResult> IngestFileAsync(string path, CancellationToken ct = default)
-        => IngestAsync(await File.ReadAllBytesAsync(path, ct), Path.GetFileName(path), ct);
+    public async Task<IngestResult> IngestFileAsync(string path, CancellationToken ct = default)
+        => await IngestAsync(await File.ReadAllBytesAsync(path, ct), Path.GetFileName(path), ct).ConfigureAwait(false);
 
     // ---------- Abfragen ----------
 
