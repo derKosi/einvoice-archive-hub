@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>einvoice-archive-hub — XML-natives E-Rechnungsarchiv für 2027/2028</title>
+<meta name="description" content="XRechnung & ZUGFeRD GoBD-konform archivieren: KoSIT-Validierung, Hash-Chain, Zeitstempel, Verfahrensdokumentation & Z7-Export. Bereit für die Ausstellungspflicht 2027/2028.">
+<style>
+:root{
+  --navy:#0A1628; --navy2:#101D33; --ink:#152238; --muted:#5B6B84;
+  --line:#E4E9F2; --bg:#F8FAFC; --card:#FFFFFF;
+  --teal:#14B8A6; --teal-dark:#0D9488; --amber:#F59E0B; --red:#E11D48; --green:#0A7D32;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{font-family:-apple-system,"Segoe UI",Roboto,Inter,sans-serif;color:var(--ink);background:var(--bg);line-height:1.6}
+.wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+h1,h2,h3{line-height:1.2;letter-spacing:-.02em}
+a{color:var(--teal-dark)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.85em;background:#0F1B30;color:#7DD3FC;padding:.15em .45em;border-radius:5px}
+.pill{display:inline-block;padding:.3rem .8rem;border-radius:999px;font-size:.78rem;font-weight:600;letter-spacing:.04em}
+
+/* NAV */
+nav{position:sticky;top:0;z-index:50;background:rgba(10,22,40,.92);backdrop-filter:blur(8px);border-bottom:1px solid rgba(255,255,255,.08)}
+nav .wrap{display:flex;align-items:center;gap:1.4rem;height:60px}
+nav .brand{color:#fff;font-weight:700;font-size:1rem;text-decoration:none}
+nav .brand span{color:var(--teal)}
+nav a.lnk{color:#B8C4D6;text-decoration:none;font-size:.9rem}
+nav a.lnk:hover{color:#fff}
+nav .cta{margin-left:auto;background:var(--teal);color:#06281F;padding:.5rem 1.1rem;border-radius:8px;font-weight:700;font-size:.9rem;text-decoration:none}
+@media(max-width:760px){nav a.lnk{display:none}}
+
+/* HERO */
+header.hero{background:linear-gradient(160deg,#0A1628 0%,#0F2242 55%,#123A4E 100%);color:#fff;padding:5.5rem 0 4.5rem}
+header.hero h1{font-size:clamp(2rem,4.6vw,3.4rem);font-weight:800;max-width:820px}
+header.hero h1 em{font-style:normal;color:var(--teal)}
+header.hero p.sub{margin-top:1.2rem;font-size:clamp(1rem,1.6vw,1.2rem);color:#B8C4D6;max-width:720px}
+.badges{margin-top:1.6rem;display:flex;flex-wrap:wrap;gap:.5rem}
+.badges .pill{background:rgba(20,184,166,.14);color:#5EEAD4;border:1px solid rgba(94,234,212,.25)}
+.cta-row{margin-top:2.2rem;display:flex;gap:1rem;flex-wrap:wrap}
+.btn{display:inline-block;padding:.85rem 1.6rem;border-radius:10px;font-weight:700;text-decoration:none;font-size:1rem}
+.btn.primary{background:var(--teal);color:#06281F;box-shadow:0 6px 24px rgba(20,184,166,.35)}
+.btn.primary:hover{background:#0FC5B0}
+.btn.ghost{border:1.5px solid rgba(255,255,255,.35);color:#fff}
+.btn.ghost:hover{border-color:var(--teal);color:var(--teal)}
+.countdown{margin-top:2.4rem;display:inline-flex;gap:1rem;align-items:baseline;background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.35);padding:.8rem 1.2rem;border-radius:12px}
+.countdown b{font-size:1.6rem;color:#FCD34D}
+.countdown span{color:#FDE68A;font-size:.88rem}
+
+/* SECTIONS */
+section{padding:4.5rem 0}
+section.alt{background:#fff}
+.kicker{color:var(--teal-dark);font-weight:700;font-size:.82rem;letter-spacing:.1em;text-transform:uppercase}
+h2{font-size:clamp(1.5rem,3vw,2.2rem);margin:.5rem 0 1rem}
+p.lead{color:var(--muted);max-width:760px;font-size:1.05rem}
+.grid{display:grid;gap:1.1rem;margin-top:2rem}
+.g3{grid-template-columns:repeat(3,1fr)}
+.g2{grid-template-columns:repeat(2,1fr)}
+@media(max-width:900px){.g3{grid-template-columns:1fr 1fr}}
+@media(max-width:640px){.g3,.g2{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:1.4rem;transition:box-shadow .2s,transform .2s}
+.card:hover{box-shadow:0 10px 30px rgba(16,29,51,.09);transform:translateY(-2px)}
+.card .ico{width:38px;height:38px;border-radius:10px;background:#E6FAF7;color:var(--teal-dark);display:flex;align-items:center;justify-content:center;font-size:1.15rem;margin-bottom:.8rem}
+.card h3{font-size:1.02rem;margin-bottom:.4rem}
+.card p{font-size:.9rem;color:var(--muted)}
+
+/* PIPELINE */
+.flow{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin-top:2rem}
+.flow .step{background:var(--navy);color:#E2E8F0;padding:.8rem 1.1rem;border-radius:10px;font-size:.85rem;font-weight:600}
+.flow .step small{display:block;font-weight:400;color:#8FA3BF;font-size:.72rem;margin-top:.15rem}
+.flow .arr{color:var(--teal);font-weight:800;font-size:1.2rem}
+
+/* STATS */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1rem;margin-top:2rem}
+@media(max-width:820px){.stats{grid-template-columns:1fr 1fr}}
+.stat{background:var(--navy);color:#fff;border-radius:14px;padding:1.6rem 1.2rem;text-align:center}
+.stat b{display:block;font-size:2rem;color:var(--teal)}
+.stat span{font-size:.82rem;color:#8FA3BF}
+
+/* SWOT */
+.swot-tabs{display:flex;gap:.6rem;margin:1.6rem 0 1rem;flex-wrap:wrap}
+.swot-tabs button{padding:.6rem 1.2rem;border-radius:9px;border:1.5px solid var(--line);background:#fff;font-weight:700;cursor:pointer;font-size:.9rem;color:var(--muted)}
+.swot-tabs button.active{background:var(--navy);color:#fff;border-color:var(--navy)}
+.swot{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+@media(max-width:700px){.swot{grid-template-columns:1fr}}
+.swot .q{border-radius:14px;padding:1.3rem;color:#fff}
+.swot .q h4{font-size:.95rem;margin-bottom:.7rem;display:flex;gap:.5rem;align-items:center}
+.swot .q ul{list-style:none}
+.swot .q li{font-size:.86rem;padding:.3rem 0 .3rem 1.2rem;position:relative;opacity:.94}
+.swot .q li::before{content:"▸";position:absolute;left:0;opacity:.7}
+.s{background:#0E7490}.w{background:#B45309}.o{background:#047857}.t{background:#BE123C}
+.swot{display:none}.swot.active{display:grid}
+.note{font-size:.82rem;color:var(--muted);margin-top:1rem}
+
+/* FUNNEL */
+.funnel{margin-top:2rem;display:grid;gap:.8rem}
+.stage{display:grid;grid-template-columns:110px 1fr 300px;gap:1rem;align-items:center;background:#fff;border:1px solid var(--line);border-radius:12px;padding:1rem 1.2rem}
+@media(max-width:820px){.stage{grid-template-columns:1fr;gap:.4rem}}
+.stage .tag{font-weight:800;font-size:.95rem}
+.stage .tag small{display:block;font-weight:500;color:var(--muted);font-size:.72rem;letter-spacing:.05em}
+.stage .body{font-size:.9rem;color:var(--muted)}
+.stage .offer{font-size:.85rem;background:#E6FAF7;border-radius:9px;padding:.6rem .8rem;color:#0F5132}
+.stage.tofu{border-left:5px solid #60A5FA}.stage.mofu{border-left:5px solid var(--teal)}.stage.bofu{border-left:5px solid #0F766E}
+
+/* FAQ */
+details{background:#fff;border:1px solid var(--line);border-radius:10px;padding:1rem 1.3rem;margin-top:.7rem}
+details summary{font-weight:700;cursor:pointer;font-size:.95rem}
+details p{margin-top:.6rem;font-size:.9rem;color:var(--muted)}
+
+/* CTA + FOOTER */
+.final{background:linear-gradient(160deg,#0A1628,#123A4E);color:#fff;text-align:center;padding:5rem 0}
+.final h2{color:#fff}
+.final p{color:#B8C4D6;max-width:640px;margin:0 auto 2rem}
+footer{padding:2rem 0;font-size:.85rem;color:var(--muted);border-top:1px solid var(--line)}
+footer .wrap{display:flex;flex-wrap:wrap;gap:1rem;justify-content:space-between}
+</style>
+</head>
+<body>
+
+<nav><div class="wrap">
+  <a class="brand" href="#top">einvoice-archive-<span>hub</span></a>
+  <a class="lnk" href="#problem">Problem</a>
+  <a class="lnk" href="#produkt">Produkt</a>
+  <a class="lnk" href="#benchmark">Benchmark</a>
+  <a class="lnk" href="#swot">SWOT</a>
+  <a class="lnk" href="#funnel">Einführung</a>
+  <a class="lnk" href="#faq">FAQ</a>
+  <a class="cta" href="#kontakt">Demo</a>
+</div></nav>
+
+<header class="hero" id="top"><div class="wrap">
+  <span class="pill" style="background:rgba(20,184,166,.15);color:#5EEAD4;border:1px solid rgba(94,234,212,.3)">XRechnung 3.0.2 · EN16931 · ZUGFeRD · GoBD</span>
+  <h1>Die E-Rechnungspflicht kommt <em>2027</em> voll durch. Ihr Archiv kann sie jetzt schon.</h1>
+  <p class="sub">einvoice-archive-hub archiviert E-Rechnungen <strong>XML-nativ</strong> — nicht nur als PDF. Validiert nach der offiziellen KoSIT-Pipeline, gesichert mit Hash-Chain und Zeitstempeln, abfragbar über Jahre, prüfungsfertig exportiert. Als Modul für Ihre Fachsoftware oder als eigenständiges Archiv.</p>
+  <div class="badges">
+    <span class="pill">KoSIT-Pipeline 3.0.2</span><span class="pill">UBL + UN/CEFACT CII</span><span class="pill">ZUGFeRD-PDF-Ingest</span><span class="pill">RFC-3161-Zeitstempel</span><span class="pill">On-Prem fähig</span>
+  </div>
+  <div class="cta-row">
+    <a class="btn primary" href="#kontakt">Live-Demo anfragen</a>
+    <a class="btn ghost" href="#produkt">So funktioniert es</a>
+  </div>
+  <div class="countdown" id="cd">⏳ <b>–</b> <span>bis zur Ausstellungspflicht ab 800.000 € Vorjahresumsatz (01.01.2027)</span></div>
+</div></header>
+
+<section id="problem"><div class="wrap">
+  <div class="kicker">Das Problem</div>
+  <h2>Der PDF-Fallstrick: Compliance ja, Datenlage nein.</h2>
+  <p class="lead">Die meisten Mittelstands-Lösungen archivieren die E-Rechnung als visualisiertes PDF. Damit ist die Aufbewahrung formal okay — aber die <strong>strukturierte Datenlage</strong> (Positionen, Steuersätze, Zahlungsdaten, Referenzen) ist weg. Ausgerechnet die, nach der das Finanzamt bei der Betriebsprüfung fragt: Datenzugriff Z1–Z3 auf Buchführungsdaten, erstmals flächendeckend für Wirtschaftsjahre ab 2025.</p>
+  <div class="grid g3">
+    <div class="card"><div class="ico">📉</div><h3>Strukturdaten verloren</h3><p>PDF-only-Archive machen maschinelle Auswertung (USt-Summen, Lieferantenanalyse, Prüfungsexporte) zum Handarbeit-Projekt.</p></div>
+    <div class="card"><div class="ico">🔍</div><h3>Prüfung 2028+</h3><p>Betriebsprüfungen greifen ab 2028 flächendeckend auf Daten ab 2025 zu. Wer heute falsch archiviert, baut Rückstand auf.</p></div>
+    <div class="card"><div class="ico">🧩</div><h3>Fachsoftware-Lücke</h3><p>Nischen-ERP-, Handwerks- und Branchenlösungen haben selten ein DMS, das XML-native E-Rechnung kann — Integrationsaufwand stoppt sie.</p></div>
+  </div>
+</div></section>
+
+<section class="alt" id="produkt"><div class="wrap">
+  <div class="kicker">Das Produkt</div>
+  <h2>Ein Archiv. Sechs Compliance-Bausteine.</h2>
+  <p class="lead">Standalone einsetzbar oder als White-Label-Modul in Ihrer Software — gleiche Engine, Ihr Branding.</p>
+  <div class="flow" aria-label="Verarbeitungspipeline">
+    <div class="step">1 · Annahme<small>XML oder ZUGFeRD-PDF</small></div><span class="arr">→</span>
+    <div class="step">2 · Profil-Routing<small>XRechnung / EN16931</small></div><span class="arr">→</span>
+    <div class="step">3 · Validierung<small>XSD + 2× Schematron</small></div><span class="arr">→</span>
+    <div class="step">4 · Struktur-Index<small>BT-Kernfelder</small></div><span class="arr">→</span>
+    <div class="step">5 · Archivierung<small>SHA-256 + Hash-Chain</small></div><span class="arr">→</span>
+    <div class="step">6 · Zeitstempel<small>RFC 3161 (TSA)</small></div>
+  </div>
+  <div class="grid g3">
+    <div class="card"><div class="ico">✅</div><h3>KoSIT-äquivalente Validierung</h3><p>XSD- und Schematron-Prüfung identisch zur offiziellen Konfiguration (XRechnung 3.0.2, UBL & CII). Muss-Regeln = Fehler, Soll-Regeln = Warnung.</p></div>
+    <div class="card"><div class="ico">📄</div><h3>ZUGFeRD-PDF-Ingest</h3><p>Eingebettete Rechnungs-XML wird aus PDF/A-3 extrahiert und geprüft; das PDF bleibt als Leseträger beweiskräftig erhalten.</p></div>
+    <div class="card"><div class="ico">🔗</div><h3>Tamper-evidente Hash-Chain</h3><p>Jeder Eintrag verknüpft den vorherigen (SHA-256). Manipulation wird nachweisbar — Integrität ab Aufnahmezeit.</p></div>
+    <div class="card"><div class="ico">⏱️</div><h3>Zeitstempel (RFC 3161)</h3><p>Optionaler TSA-Zeitstempel je Beleg bindet die Aufnahmezeit unabhängig beweisbar — inklusive Token-Ablage und Imprint-Prüfung.</p></div>
+    <div class="card"><div class="ico">📚</div><h3>Auto-Verfahrensdokumentation</h3><p>Die GoBD-VD generiert sich aus dem Live-Systemzustand: Ressourcen mit SHA-256, Chain-Status, Zeitstempel-Quote — immer aktuell.</p></div>
+    <div class="card"><div class="ico">🏛️</div><h3>Z7/GDPdU-Export</h3><p>Prüfungspaket auf Knopfdruck: index.xml mit Felddokumentation, CSV, Belegkopien, SHA256SUMS, Chain-Report.</p></div>
+  </div>
+</div></section>
+
+<section id="benchmark"><div class="wrap">
+  <div class="kicker">Belegt, nicht behauptet</div>
+  <h2>Performance, die im Mittelstand keine Wünsche offenlässt.</h2>
+  <p class="lead">Gemessen an 100 synthetischen XRechnungen durch die komplette Pipeline (Routing → XSD → 2× Schematron → Struktur-Extraktion → Archivierung). Ein Handwerksbetrieb verarbeitet sein ganzes Rechnungsjahr damit in unter fünf Minuten.</p>
+  <div class="stats">
+    <div class="stat"><b>1.354</b><span>Belege / Minute</span></div>
+    <div class="stat"><b>31 ms</b><span>Median pro Beleg</span></div>
+    <div class="stat"><b>109 ms</b><span>p95 pro Beleg</span></div>
+    <div class="stat"><b>13 ms</b><span>Chain-Verify (100 Belege)</span></div>
+  </div>
+  <p class="note">Kaltstart (Kompilierung aller Schematrons): 3,2 s einmalig. Reproduzierbar: <code>python -m einvoice_archive_hub.benchmark</code></p>
+</div></section>
+
+<section class="alt" id="swot"><div class="wrap">
+  <div class="kicker">Strategische Einordnung</div>
+  <h2>SWOT — für das Gründerteam und für C-Level-Entscheider.</h2>
+  <p class="lead">Zwei Perspektiven, beide ehrlich: Was das Produkt kann — und wo die offenen Flanken liegen, die wir mit dem Marktvalidierungsplan adressieren.</p>
+
+  <div class="swot-tabs" role="tablist">
+    <button class="active" data-t="s1" role="tab">🧑‍💻 Gründerteam / Produkt</button>
+    <button data-t="s2" role="tab">🏛️ C-Level-Perspektive (Kunde)</button>
+  </div>
+
+  <div class="swot active" id="s1">
+    <div class="q s"><h4>💪 Stärken</h4><ul>
+      <li>Benutzbarer MVP in 3 Tagen gebaut: KoSIT-äquivalente Validierung ohne Java (SaxonC) — technischer Kopfstart</li>
+      <li>Compliance-Tiefe (Hash-Chain, TSA, VDoku, Z7) als eigentlicher Moat — Konvertierung kann jeder, Beweisführung nicht</li>
+      <li>Harte Belege: 26 Tests, CI, 1.354 Belege/min, Benchmark reproduzierbar</li>
+      <li>Lizenzbild sauber: MIT + Apache-2.0/EUPL-Artefakte, vendored mit NOTICE</li>
+    </ul></div>
+    <div class="q w"><h4>⚠️ Schwächen</h4><ul>
+      <li>Null Marktkontakt bisher — Value-Proposition basiert auf Recherche, nicht auf Interviews</li>
+      <li>Ein-Personen-Setup: Bus-Faktor 1, begrenzte Vertriebskapazität</li>
+      <li>Keine qualifizierten Zeitstempel (eIDAS) und kein TR-ESOR — für Konzerntöchter noch ein Hinderungsgrund</li>
+      <li>Brand/Marke unaufgebaut; „einvoice-archive-hub" ist ein Reponame, kein Produktname</li>
+    </ul></div>
+    <div class="q o"><h4>🚀 Chancen</h4><ul>
+      <li>Zwangstermin 2027/2028 erzeugt echten Druck — Fachsoftware-Hersteller stehen vor Build-vs-Buy mit Deadline</li>
+      <li>White-Label-Modell: 1 gewonnener Hersteller = hunderte Endkunden ohne eigener Vertrieb</li>
+      <li>ViDA harmonisiert EU-Rechnungswesen ab 2030 — Architektur (XML-nativ, mandantenfähig) ist EU-ready erweiterbar</li>
+      <li>On-Prem + Datenschutz-Made-in-Germany als Differenzierung gegen US-Cloud-Tools</li>
+    </ul></div>
+    <div class="q t"><h4>⛔ Risiken</h4><ul>
+      <li>Große Fibu-SaaS (Lexware, sevDesk, DATEV-Ökosystem) bauen XML-Archivierung ein → Fenster schließt sich, Geschwindigkeit entscheidet</li>
+      <li>Fachsoftware-Hersteller entscheiden oft für „Build" aus Stolz/ Kontrolle — Buy-Argumente (Deadline-Risiko, Prüf-Know-how) müssen hart verkaufen</li>
+      <li>Regulatorische Verschiebungen (BMF-FAQ, Übergangsfristen) können Dringlichkeiten ändern</li>
+      <li>Open-Source-Nachahmung: Kernkomponenten sind öffentliche Standards — Differenzierung muss im Compliance-Layer bleiben</li>
+    </ul></div>
+  </div>
+
+  <div class="swot" id="s2">
+    <div class="q s"><h4>💪 Was C-Level heute gewinnt</h4><ul>
+      <li>Prüfungssicherheit ab Tag 1: archiviert wird beweisorientiert (Chain + Zeitstempel + VD), nicht „irgendwie digital"</li>
+      <li>Klarheit vor 2027: Abnahmekriterium „XML-nativ + Z7-Export" ist objektiv prüfbar, kein Berater-Wolkenschieben</li>
+      <li>Kein Projekt: Modul einbetten oder Archiv anbinden — Wochen, nicht Monate</li>
+      <li>On-Prem-Option schützt sensible Belegdaten (Auftrags-, Kunden-, Gehaltskontext)</li>
+    </ul></div>
+    <div class="q w"><h4>⚠️ Was C-Level kritisch sieht</h4><ul>
+      <li>„Hat das schon andere nutzen?" — Referenzkunden fehlen noch (deshalb Pilotpreis / Design-Partner-Programm)</li>
+      <li>Bestands-Kopplung: Wer Lexware/DATEV-Cosystem tief integriert hat, fragt nach Migrations-/Gegenrichtung (liegt teils auf Partnerseite, transparent kommuniziert)</li>
+      <li>Verfahrensdokumentation muss vom eigenen Steuerberater akzeptiert werden — Formate liefern wir, Freigabe ist Dialog</li>
+      <li>Budget-Disziplin: Compliance-Budgets konkurrieren mit Umsatzthemen; ROI-Argument ist Betriebsprüfungs- und Nacharbeit-Risiko</li>
+    </ul></div>
+    <div class="q o"><h4>🚀 Hebel für Entscheider</h4><ul>
+      <li>Betriebsprüfung wird zur Routine: Z7-Export auf Knopfdruck statt Wochenend-Marathons mit Excel</li>
+      <li>Strukturdaten als Nebenprodukt: Lieferanten-, Kosten- und Steueranalysen über Jahre werden abfragbar — Datenschatz statt Risiko</li>
+      <li>ViDA/2030-Fähigkeit: wer jetzt XML-nativ archiviert, ist für EU-Digital-Reporting vorbereitet, nicht im Nachholmodus</li>
+      <li>Compliance als Verkaufsargument Richtung eigene Kunden („revisionssichere Abwicklung")</li>
+    </ul></div>
+    <div class="q t"><h4>⛔ Was C-Level fürchtet (und unsere Antwort)</h4><ul>
+      <li>Anbieter-Abhängigkeit bei Compliance-Kern — Antwort: Datenformat offen (XML + JSONL + SHA256SUMS), Export jederzeit vollständige Kopie</li>
+      <li>Betriebsprüfung bleibt trotzdem schiefzugehen — Antwort: VDoku + Chain-Report sind prüferlesbar, Vorab-Testlauf des Z7-Exports möglich</li>
+      <li>Versteckte Kosten (TSAs, Hosting) — Antwort: On-Prem, TSA konfigurierbar, eindeutige Lizenz ohne Nutzer-Metering</li>
+      <li>Projekt stirbt (Bus-Faktor) — Antwort: Source-Verfügbarkeit vertraglich zugesichert (Escrow-Option), Formatoffenheit macht Wechsel möglich</li>
+    </ul></div>
+  </div>
+  <p class="note">Beide Matrizen sind Arbeitsdokumente: Sie werden mit jedem Kundeninterview scharfer — nicht schöner, sondern genauer.</p>
+</div></section>
+
+<section id="funnel"><div class="wrap">
+  <div class="kicker">Go-to-Market</div>
+  <h2>Der Funnel: von der Pflicht zur Unterschrift.</h2>
+  <p class="lead">Bewusst kalt-kanalfrei gestartet (kein Ad-Budget): Inhalt trifft die Suchanfragen, die 2026/2027 ohnehin explodieren — und führt zu einem Produkt, das in der Demo sofort überzeugt.</p>
+  <div class="funnel">
+    <div class="stage tofu"><div class="tag">TOFU<small>Bewusstsein</small></div>
+      <div class="body">Themen-Ccontent, der die Pflicht erklärt: „E-Rechnung 2027 Fristen für Handwerk", „XRechnung-Strukturdaten archivieren", „GoBD-Z7-Export Checkliste". SEO auf Nischenfragen, die die Großen ignorieren.</div>
+      <div class="offer">→ Landing Pages + Checklisten-Downloads (E-Mail-Einwilligung, Doppel-Opt-in)</div></div>
+    <div class="stage mofu"><div class="tag">MOFU<small>Erwägung</small></div>
+      <div class="body">Bewertungshilfen mit Substanz: Build-vs-Buy-Briefing für Fachsoftware-Hersteller, Betriebsprüfungs-Readiness-Selbsttest, Benchmark-/Architektur-Whitepaper (open: dieses Repo als Nachweis technischer Substanz).</div>
+      <div class="offer">→ Selbsttest-Tool + Deep-Dive-Dokumente → Newsletter / persönliche Follow-ups</div></div>
+    <div class="stage bofu"><div class="tag">BOFU<small>Entscheidung</small></div>
+      <div class="body">Risikofreie Probe: eigene Belege in der Demo-Instanz hochladen (Web-UI), Z7-Export gegenprobieren, Pilotkontakt. Design-Partner-Programm: 2 Pilotkunden, feste Deadline, gemeinsames Referenzstatement.</div>
+      <div class="offer">→ Pilotvertrag mit Erfolgskriterium „Z7-Export vom Finanzamt-Prüfer lesbar" → Upgrade auf Lizenz/White-Label</div></div>
+  </div>
+  <p class="note">KPI-Set für den Start: TOFU = organische Sessions je Themenseite · MOFU = Selbsttest-Abschlüsse · BOFU = Demo-Uploads & Pilotgespräche. Ein Metric pro Stufe, keine Vanity-Metriken.</p>
+</div></section>
+
+<section class="alt" id="faq"><div class="wrap">
+  <div class="kicker">Einwände</div>
+  <h2>Häufige Fragen — ehrlich beantwortet.</h2>
+  <details open><summary>Was genau ist „XML-nativ" — und warum ist das der Unterschied?</summary>
+  <p>Eine XRechnung ist primär strukturierte Daten (XML), das PDF ist nur Leseträger (bei ZUGFeRD) oder existiert gar nicht (bei reiner XRechnung). Wir archivieren das XML als Beweisträger vollständig, indizieren die Kernfelder und halten jede Abfrage über Jahre maschinell möglich. PDF-only-Archive verlieren genau diese Datenlage.</p></details>
+  <details><summary>Ist das GoBD-konform? Gibt es ein Zertifikat?</summary>
+  <p>Das Verfahren liefert die technischen GoBD-Bausteine: Unveränderbarkeit (Hash-Chain, append-only), Verfahrensdokumentation (automatisch generiert), Nachvollziehbarkeit (Audit-Bundle, Z7-Export). Zertifizierungen nach GoBD gibt es formell nicht — was zählt, ist das Zusammenspiel beim Prüfer, und genau dafür sind die Exporte gestaltet. Rechtsberatung ersetzt das nicht und will es nicht.</p></details>
+  <details><summary>Wir nutzen DATEV / Lexware / sevDesk. Brauchen wir das noch?</summary>
+  <p>Für die Fibu-Belege, die in diesen Systemen landen: dort wird schon gut gearbeitet. Die Lücke liegt bei Belegen aus Fachsoftware, Projekträumen, On-Prem-Systemen und bei der Frage, was mit dem XML der *Ausgangs*-rechnungen aus eigenen Systemen passiert — genau dafür ist das Modul gebaut.</p></details>
+  <details><summary>On-Prem oder Cloud?</summary>
+  <p>Beides vorgesehen; aktuell on-prem-fähig (Docker-Image, Archiv als Volume). Der Architektur-Sinn: Belegdaten bleiben im Betriebshoheitsraum, die Validierungs-Ressourcen sind im Image enthalten.</p></details>
+  <details><summary>Wie schnell ist Integration in unsere Fachsoftware?</summary>
+  <p>Mechanisch einfach: HTTP-API mit OpenAPI-Spec, Python-SDK als Referenz, Webhooks geplant. Realistisch sind 2–6 Wochen je nach Tiefe (nur Ingest vs. Einbettung des Viewers vs. White-Label-UI).</p></details>
+</div></section>
+
+<section class="final" id="kontakt"><div class="wrap">
+  <div class="kicker" style="color:#5EEAD4">Nächster Schritt</div>
+  <h2>Sehen Sie Ihre eigene Rechnung im offiziellen Viewer.</h2>
+  <p>Schicken Sie zwei XRechnungen oder ZUGFeRD-PDFs (Demo-Daten reichen) — Sie bekommen eine Demo-Instanz mit Ihren Belegen, den Z7-Export und die Verfahrensdokumentation als Paket. 15 Minuten im Call, ohne Verkaufsfolie.</p>
+  <a class="btn primary" href="mailto:kontakt@example.de?subject=Demo%20einvoice-archive-hub">Demo anfragen</a>
+  <p style="margin-top:1.4rem;font-size:.85rem">Oder direkt: <code style="background:rgba(255,255,255,.1);color:#5EEAD4">eah serve --root ./demo</code> — der Code ist da, die Demo läuft lokal.</p>
+</div></section>
+
+<footer><div class="wrap">
+  <span>einvoice-archive-hub · XML-natives E-Rechnungsarchiv · v0.3.0</span>
+  <span>KoSIT-Pipeline 3.0.2 · 26 Tests · CI-geprüft · Quellcode auf Anfrage</span>
+</div></footer>
+
+<script>
+// Countdown bis 01.01.2027
+const target = new Date("2027-01-01T00:00:00+01:00");
+function tick(){
+  const d = Math.max(0, Math.ceil((target - Date.now())/86400000));
+  document.querySelector("#cd b").textContent = d + " Tage";
+}
+tick(); setInterval(tick, 60000);
+// SWOT-Tabs
+document.querySelectorAll(".swot-tabs button").forEach(b=>{
+  b.addEventListener("click",()=>{
+    document.querySelectorAll(".swot-tabs button").forEach(x=>x.classList.remove("active"));
+    document.querySelectorAll(".swot").forEach(x=>x.classList.remove("active"));
+    b.classList.add("active");
+    document.getElementById(b.dataset.t).classList.add("active");
+  });
+});
+</script>
+</body>
+</html>
