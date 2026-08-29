@@ -1,9 +1,13 @@
 name: CI
 
+# Bewusst KEINE Automatik bei jedem Commit/Push/PR.
+# Läuft nur: (1) bei Tag-Push (v*), (2) manuell via GitHub-UI
+# (Actions -> CI -> Run workflow) oder `gh workflow run ci.yml`.
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags:
+      - "v*"
+  workflow_dispatch:
 
 jobs:
   test:
