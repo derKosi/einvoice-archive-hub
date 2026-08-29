@@ -1,0 +1,43 @@
+name: dotnet
+
+# Nur bei Tag-Push (v*) oder manuell — wie der Haupt-CI.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-test-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore & Build
+        run: |
+          dotnet restore dotnet/EInvoiceArchiveHub/EInvoiceArchiveHub.csproj
+          dotnet build dotnet/EInvoiceArchiveHub/EInvoiceArchiveHub.csproj -c Release --no-restore
+
+      - name: Test
+        run: dotnet test dotnet/EInvoiceArchiveHub.Tests/EInvoiceArchiveHub.Tests.csproj -c Release --no-build --verbosity normal
+
+      - name: Pack (NuGet)
+        run: dotnet pack dotnet/EInvoiceArchiveHub/EInvoiceArchiveHub.csproj -c Release -o ./nuget-out --no-build
+
+      - name: Upload .nupkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-package
+          path: ./nuget-out/*.nupkg
+
+      # Publish auf nuget.org nur bei Tag UND wenn Secret gesetzt:
+      - name: Publish to nuget.org (optional)
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && vars.NUGET_PUBLISH == 'true' }}
+        run: |
+          dotnet nuget push ./nuget-out/*.nupkg \
+            --api-key ${{ secrets.NUGET_API_KEY }} \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
