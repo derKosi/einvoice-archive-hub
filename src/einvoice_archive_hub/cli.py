@@ -61,6 +61,9 @@ def _add_archive(p):
     vd = sub.add_parser("vdoku", help="Verfahrensdokumentation (GoBD) automatisch generieren")
     vd.add_argument("--out", default=None, help="Ausgabepfad (Markdown); Default: <root>/verfahrensdokumentation.md")
 
+    z7 = sub.add_parser("export-z7", help="Z7/GDPdU-Export für die Betriebsprüfung (index.xml + CSV + Belege)")
+    z7.add_argument("--out", default=None, help="Ausgabepfad; Default: <root>/z7-export")
+
     q = sub.add_parser("query", help="Strukturdaten-Abfrage (Aggregation)")
     q.add_argument("field", help="Feld, z. B. tax_amount, total_amount, net_amount")
     q.add_argument("--by", default="supplier_name", help="Gruppierungsfeld")
@@ -163,6 +166,13 @@ def _cmd_archive(args) -> int:
         print(f"Verfahrensdokumentation geschrieben: {out_path} ({len(text)} Zeichen)")
         return 0
 
+    if args.op == "export-z7":
+        from .z7export import export_z7
+
+        out = export_z7(store, args.out)
+        print(f"Z7-Export: {out} (index.xml, rechnungen.csv, belege/, SHA256SUMS, chain-report.json)")
+        return 0
+
     if args.op == "query":
         entries = store.query(supplier=args.supplier, date_from=args.date_from, date_to=args.date_to)
         groups: dict[str, float] = {}
@@ -182,7 +192,7 @@ def _cmd_archive(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="eah", description="E-Rechnungs-Archiv-Hub (XRechnung/EN16931)")
-    ap.add_argument("--version", action="version", version="%(prog)s 0.2.0")
+    ap.add_argument("--version", action="version", version="%(prog)s 0.3.0")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     v = sub.add_parser("validate", help="Nur validieren")
