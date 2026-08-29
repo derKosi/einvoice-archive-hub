@@ -1,0 +1,105 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "einvoice-archive-hub API",
+    "version": "0.3.0",
+    "description": "XML-natives E-Rechnungsarchiv: Ingest (XML/ZUGFeRD-PDF), Validierung nach KoSIT-Pipeline (XRechnung 3.0.2 / EN16931), Strukturdaten-Abfrage, Hash-Chain-Prüfung.",
+    "license": { "name": "MIT" }
+  },
+  "servers": [{ "url": "http://127.0.0.1:8731", "description": "Lokale Web-UI (eah serve)" }],
+  "paths": {
+    "/api/entries": {
+      "get": {
+        "summary": "Archiv-Einträge listen/filtern",
+        "parameters": [
+          { "name": "q", "in": "query", "schema": { "type": "string" }, "description": "Freitext in Geschäftsfeldern/Dateiname" },
+          { "name": "valid", "in": "query", "schema": { "type": "string", "enum": ["1", "0"] }, "description": "Validierungsstatus filtern" },
+          { "name": "from", "in": "query", "schema": { "type": "string", "format": "date" }, "description": "issue_date >= from" },
+          { "name": "to", "in": "query", "schema": { "type": "string", "format": "date" }, "description": "issue_date <= to" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Liste von Einträgen",
+            "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Entry" } } } }
+          }
+        }
+      }
+    },
+    "/api/ingest": {
+      "post": {
+        "summary": "Dokument hochladen (XML oder ZUGFeRD-PDF)",
+        "description": "Body = rohe XML-Bytes (UBL/CII) oder PDF mit eingebetteter E-Rechnungs-XML. Validiert und archiviert.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/xml": { "schema": { "type": "string", "format": "binary" } },
+            "application/pdf": { "schema": { "type": "string", "format": "binary" } },
+            "application/octet-stream": { "schema": { "type": "string", "format": "binary" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Archiviert",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IngestResult" } } }
+          },
+          "422": {
+            "description": "Nicht verarbeitbar (kein XML im PDF, Validierungsfehler)",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "400": { "description": "Leerer Body" }
+        }
+      }
+    },
+    "/doc/{doc_id}": {
+      "get": {
+        "summary": "HTML-Viewer (offizieller KoSIT XRechnung-Viewer)",
+        "parameters": [{ "name": "doc_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "HTML" }, "404": { "description": "Nicht gefunden" } }
+      }
+    },
+    "/entry/{doc_id}": {
+      "get": {
+        "summary": "HTML-Detailseite eines Eintrags",
+        "parameters": [{ "name": "doc_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "HTML" }, "404": { "description": "Nicht gefunden" } }
+      }
+    },
+    "/blob/{sha256}.xml": {
+      "get": {
+        "summary": "Original-XML herunterladen",
+        "parameters": [{ "name": "sha256", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "XML", "content": { "application/xml": {} } }, "404": { "description": "Nicht gefunden" } }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Entry": {
+        "type": "object",
+        "properties": {
+          "doc_id": { "type": "string" },
+          "sha256": { "type": "string" },
+          "valid": { "type": "boolean" },
+          "scenario": { "type": ["string", "null"] },
+          "business": { "type": "object", "description": "Strukturdaten (issue_date, supplier_name, total_amount, ts_time, view, …)" },
+          "entry_hash": { "type": "string", "description": "Hash-Chain-Eintragshash" }
+        }
+      },
+      "IngestResult": {
+        "type": "object",
+        "properties": {
+          "doc_id": { "type": "string" },
+          "valid": { "type": "boolean" },
+          "scenario": { "type": ["string", "null"] },
+          "findings": { "type": "integer" },
+          "business": { "type": "object" },
+          "view_url": { "type": ["string", "null"] }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "properties": { "error": { "type": "string" }, "details": { "type": "array", "items": { "type": "string" } } }
+      }
+    }
+  }
+}
