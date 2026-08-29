@@ -115,3 +115,33 @@ def test_sdk_against_live_server(store_with_data):
     with pytest.raises(ArchiveError) as ei:
         c.ingest_bytes(b"%PDF-1.4 no attachment", "broken.pdf")
     assert ei.value.status == 422
+
+
+def test_validate_only_endpoint(store_with_data):
+    """Validate-only: prüft, ändert das Archiv NICHT."""
+    import tempfile
+
+    from einvoice_archive_hub.webui import run_server
+    from einvoice_archive_hub.client import ArchiveClient
+
+    tmp = Path(tempfile.mkdtemp(prefix="val-arch-"))
+    t = threading.Thread(target=run_server, args=(str(tmp), "127.0.0.1", 8752), daemon=True)
+    t.start()
+    time.sleep(2.0)
+    c = ArchiveClient("http://127.0.0.1:8752")
+
+    xml = (DATA / "01.01a-INVOICE_ubl.xml").read_bytes()
+    rep = c.validate_bytes(xml, "inv.xml")
+    assert rep["valid"] is True
+    assert rep["scenario"] == "XRechnung 3.0.2 (UBL Invoice)"
+    assert isinstance(rep["findings"], list)
+    assert rep["business"].get("invoice_number")
+
+    # Archiv bleibt leer
+    assert c.entries() == []
+
+    # Broken: valid=false statt HTTP-Fehler (Report, nicht Exception)
+    bad = xml.replace(b"EUR", b"USD", 1)
+    rep2 = c.validate_bytes(bad, "inv.xml")
+    assert rep2["valid"] is False
+    assert any(f["severity"] in ("error", "warning") for f in rep2["findings"])

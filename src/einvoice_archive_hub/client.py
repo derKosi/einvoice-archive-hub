@@ -70,6 +70,22 @@ class ArchiveClient:
 
     # ---------- API ----------
 
+    def validate_bytes(self, data: bytes, filename: str = "invoice.xml") -> dict:
+        """Validate-only: prüft ohne zu archivieren. Gibt den vollen Report zurück."""
+        ctype = "application/pdf" if filename.lower().endswith(".pdf") or data[:5] == b"%PDF-" else "application/xml"
+        status, body = self._post("/api/validate", data, ctype)
+        if status != 200:
+            try:
+                err = json.loads(body).get("error", body.decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001
+                err = body.decode("utf-8", "replace")
+            raise ArchiveError(status, str(err))
+        return json.loads(body)
+
+    def validate_file(self, path: str | Path) -> dict:
+        p = Path(path)
+        return self.validate_bytes(p.read_bytes(), filename=p.name)
+
     def ingest_bytes(self, data: bytes, filename: str = "upload.xml") -> IngestResult:
         ctype = "application/pdf" if filename.lower().endswith(".pdf") or data[:5] == b"%PDF-" else "application/xml"
         status, body = self._post("/api/ingest", data, ctype)

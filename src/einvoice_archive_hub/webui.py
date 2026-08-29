@@ -190,12 +190,52 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
 
         def do_POST(self):  # noqa: N802
             u = urlparse(self.path)
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+
+            if u.path == "/api/validate":
+                """Validate-only: prüft ohne zu archivieren (Sende-Preview, CI-Gate)."""
+                if not body:
+                    self._send(400, json.dumps({"error": "leerer Body"}).encode(), "application/json")
+                    return
+                if body[:5] == b"%PDF-":
+                    from .zugferd import extract_from_pdf
+
+                    zx = extract_from_pdf(body)
+                    if not zx.has_xml:
+                        self._send(422, json.dumps({"error": "Kein E-Rechnungs-XML im PDF", "details": zx.errors}, ensure_ascii=False).encode(), "application/json")
+                        return
+                    body = zx.xml_bytes
+                try:
+                    res = engine.validate_bytes(body, source="api-validate")
+                except Exception as exc:  # noqa: BLE001
+                    self._send(422, json.dumps({"error": f"Validierung fehlgeschlagen: {exc}"}, ensure_ascii=False).encode(), "application/json")
+                    return
+                self._send(
+                    200,
+                    json.dumps(
+                        {
+                            "valid": res.valid,
+                            "scenario": res.scenario,
+                            "spec_id": res.spec_id,
+                            "duration_ms": res.duration_ms,
+                            "findings": [
+                                {"severity": f.severity, "flag": f.flag, "rule": f.rule_id,
+                                 "text": f.text, "location": f.location, "scenario": f.scenario}
+                                for f in res.findings
+                            ],
+                            "business": extract_business(body),
+                        },
+                        ensure_ascii=False, indent=2,
+                    ).encode("utf-8"),
+                    "application/json",
+                )
+                return
+
             if u.path != "/api/ingest":
                 self._send(404, b"not found")
                 return
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
             if not body:
                 self._send(400, json.dumps({"error": "leerer Body"}).encode(), "application/json")
                 return
