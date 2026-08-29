@@ -15,11 +15,15 @@
 - [ ] TR-ESOR ARS/Evidence-Records (X-ArchivE-Rechnung-Anlehnung)
 - [ ] Z7-Datenzugriff-Export (GDPdU-konformes CSV/DSC-Format)
 
-## v0.3 — Connector-Layer (Hypothese aus dem Market Research)
-- [ ] Eingangsordner/E-Mail-Watchers (IMAP) als Ingest-Quellen
-- [ ] DATEV accounting:documents-Weiterleitung valider Belege
+## v0.3 — Connector-Layer & Operationalisierung (teilweise done)
+- [x] Z7/GDPdU-Export (`eah … export-z7`: index.xml + CSV + Belege + SHA256SUMS)
+- [x] OpenAPI-Spec (3.1) + Zero-Dependency-Python-SDK (`client.py`)
+- [x] Docker/On-Prem-Paket (`Dockerfile`, `docs/deploy-docker.md`)
+- [x] Bulk-Benchmark: 1.354 Belege/min bei voller Pipeline (`docs/benchmark-results.md`)
 - [ ] Webhooks für Fachsoftware (JTL/Handwerk/awork-Klasse)
 - [ ] Mehrmandantenfähigkeit (Archiv-Roots je Mandant)
+- [ ] Eingangsordner/E-Mail-Watchers (IMAP) als Ingest-Quellen
+- [ ] DATEV accounting:documents-Weiterleitung valider Belege
 
 ## v1.0 — White-Label-Embedding
 - [ ] Python-SDK + OpenAPI-Spec der Web-API

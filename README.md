@@ -24,8 +24,12 @@ Rechnung.
 | **GoBD-Archiv-Store** | Content-addressed Blobs (SHA-256), append-only JSONL-Index, **Tamper-evidente Hash-Chain** (Genesis → jeder Eintrag verknüpft den vorherigen), idempotente Aufnahme |
 | **Struktur-Index** | Extraktion von BT-Kernfeldern aus UBL *und* UN/CEFACT CII (Nummer, Datum, Lieferant, Käufer, Leitweg-ID, Netto/USt/Brutto, Währung) → abfragbar & aggregierbar |
 | **Viewer** | Offizieller KoSIT XRechnung-Viewer (Apache-2.0) als eingebettete HTML-Ansicht jedes archivierten Dokuments |
-| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku`, `serve` |
-| **Web-UI** | Stdlib-Server: Übersichtstabelle, Upload-API (`POST /api/ingest`), Viewer-Routing, Blob-Download |
+| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku/export-z7`, `serve` |
+| **Web-UI** | Stdlib-Server: Übersicht mit Suche/Datums-/Statusfiltern, Upload-Formular (XML & ZUGFeRD-PDF), Detailseiten, Empty/Error-States |
+| **Z7/GDPdU-Export** | `eah … export-z7`: index.xml (dokumentierte Felder, Encoding, Trennzeichen) + rechnungen.csv + Original-XML-Belege + SHA256SUMS + chain-report |
+| **OpenAPI-Spec + SDK** | `openapi.json` (3.1) + `client.py`: Zero-Dependency-Python-Client (ingest/entries/download) |
+| **Docker** | On-Prem-Image (python:3.12-slim), Volume für Archiv, Healthcheck — siehe `docs/deploy-docker.md` |
+| **Benchmark** | `python -m einvoice_archive_hub.benchmark` — gemessen: 1.354 Belege/min bei voller Pipeline (Ergebnisse in `docs/benchmark-results.md`) |
 
 ## Quickstart
 
@@ -56,7 +60,10 @@ python3 scripts/vendor_resources.py
 
 # Web-UI
 ./.venv/bin/eah serve --root ./archives/demo --port 8731
-# -> http://127.0.0.1:8731  (Upload: POST /api/ingest mit XML-Body)
+# -> http://127.0.0.1:8731  (Upload-Formular, Filter, Detailseiten)
+
+# Z7/GDPdU-Export für die Betriebsprüfung
+./.venv/bin/eah archive --root ./archives/demo export-z7
 
 # Tests
 ./.venv/bin/python -m pytest
@@ -102,5 +109,5 @@ Ursprungsprojekte — Details in `NOTICE.md`.
 
 ## Status
 
-v0.2.0 — Vertical Slice + ZUGFeRD-Ingest, RFC-3161-Zeitstempel, Auto-Verfahrensdokumentation; 21 Tests grün.
+v0.3.0 — + Z7/GDPdU-Export, OpenAPI/SDK, Docker, Web-UI v2, Benchmark; 26 Tests grün.
 Nächste Schritte: `ROADMAP.md`.
