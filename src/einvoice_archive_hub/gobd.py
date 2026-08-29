@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 GENESIS = "0" * 64
+DEFAULT_TSA_URL_FALLBACK = "http://freetsa.org/tsr"
 
 
 def _utcnow_iso() -> str:
@@ -115,6 +116,8 @@ class ArchiveStore:
         filename: str = "invoice.xml",
         render_view: bool = True,
         engine=None,
+        timestamp: bool = False,
+        tsa_url: str | None = None,
     ) -> ArchiveEntry:
         doc_sha = hashlib.sha256(xml_bytes).hexdigest()
         doc_id = doc_sha[:16]
@@ -160,6 +163,28 @@ class ArchiveStore:
                 entry.business["view"] = f"views/{doc_id}.html"
             except Exception:  # noqa: BLE001  — View ist nice-to-have
                 pass
+
+        # RFC-3161-Zeitstempel (opt-in), je Dokument
+        if timestamp:
+            from .timestamping import request_timestamp
+
+            tsa_url = tsa_url or DEFAULT_TSA_URL_FALLBACK
+            ts = request_timestamp(xml_bytes, tsa_url=tsa_url)
+            entry.business["ts_time"] = ts.gen_time.isoformat() if ts.gen_time else None
+            entry.business["ts_serial"] = ts.serial
+            entry.business["ts_tsa"] = ts.tsa
+            entry.business["ts_imprint_ok"] = ts.imprint_matches
+            entry.business["ts_status"] = ts.status
+            if ts.token_bytes:
+                ts_dir = self.root / "timestamps"
+                ts_dir.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(dir=ts_dir)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(ts.token_bytes)
+                os.replace(tmp, ts_dir / f"{doc_id}.tsr")
+                entry.business["ts_token"] = f"timestamps/{doc_id}.tsr"
+            if not ts.ok:
+                entry.business["ts_error"] = ts.error
 
         entry.entry_hash = entry.compute_hash()
         self._append_entry(entry)
