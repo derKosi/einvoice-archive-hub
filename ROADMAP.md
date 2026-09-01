@@ -11,7 +11,7 @@
 ## v0.2 — Compliance-Tiefe (done)
 - [x] ZUGFeRD 2.x / Factur-X-Ingest: XML aus PDF/A-3 extrahieren, validieren, PDF als Leseträger mitspeichern
 - [x] RFC 3161 Zeitstempel (TSA-Anbindung, Default freetsa.org via HTTPS; Token-Ablage, Imprint-Prüfung und CMS-Signaturprüfung gegen das im Token enthaltene TSA-Zertifikat)
-- [ ] TSA-Zertifikatskette bis zur Vertrauenswurzel + OCSP/CRL-Revokationsprüfung (ergänzt die CMS-Signaturprüfung um "offizielle" TSA-Identität)
+- [x] TSA-Zertifikatskette bis zur Vertrauenswurzel + OCSP/CRL-Revokationsprüfung (Kernlogik M3a in `timestamping.verify_token`, Wiring M3b: `eah archive verify --tsa [--tsa-trust-roots …] [--tsa-revocation]`, worst-of-Aggregation, VDoku-Dokumentation der Konfiguration)
 - [x] Verfahrensdokumentation automatisch generiert aus Store-Metadaten (`eah … vdoku`)
 - [ ] TR-ESOR ARS/Evidence-Records (X-ArchivE-Rechnung-Anlehnung)
 - [x] Z7-Datenzugriff-Export (GDPdU-konformes CSV/DSC-Format; ausgeliefert in v0.3, siehe unten)

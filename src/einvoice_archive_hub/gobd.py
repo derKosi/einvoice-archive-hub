@@ -20,8 +20,9 @@ Eigenschaften:
 Bewusste Grenzen: Keine qualifizierten Zeitstempel (eIDAS) und keine
 TR-ESOR-Einbettung (siehe ROADMAP.md). RFC-3161-Zeitstempel werden mit
 ihrer CMS-Signatur gegen das im Token enthaltene TSA-Zertifikat geprüft
-(timestamping.py) — die vollständige Zertifikatskette/OCSP/CRL bleibt
-Roadmap. Die Hash-Chain beweist Integrität ab Aufnahmezeit.
+(timestamping.py); Zertifikatskette (Trust-Anker) und Widerrufsprüfung
+(CRL/OCSP) sind opt-in über verify_timestamps()/`eah archive verify --tsa`
+ verfügbar. Die Hash-Chain beweist Integrität ab Aufnahmezeit.
 """
 from __future__ import annotations
 
@@ -375,6 +376,75 @@ class ArchiveStore:
         return True, None
 
     # ---------- Aufnahme ----------
+
+    def verify_timestamps(
+        self,
+        trust_roots: list[bytes | str | Path] | None = None,
+        check_revocation: bool = False,
+    ) -> list[dict]:
+        """Prüft alle gespeicherten Zeitstempel-Token gegen ihre Belege.
+
+        Je Eintrag mit Token (business["ts_token"]): Imprint-Abgleich und
+        CMS-Signatur, optional Zertifikatskette (trust_roots) und
+        Widerrufsprüfung (check_revocation) — via timestamping.verify_token.
+        Der Index bleibt unangetastet (append-only); die Ergebnisse sind
+        flüchtig und werden über `eah archive verify --tsa` ausgewiesen.
+
+        Aggregation je Beleg als worst-of:
+        "failed" (Imprint-/Signatur-/Kettenprüfung fehlgeschlagen oder
+        Token widerrufen) > "unbekannt" (nicht auswertbar: Token fehlt/
+        nicht parsbar, keine Trust-Anker, CRL/OCSP-Abruffehler) > "ok".
+        Fehler werden niemals still als "ok" gemeldet.
+
+        Rückgabe: Liste je geprüftem Token mit doc_id, status, Einzelergebnissen
+        und Detail-Begründung.
+        """
+        from .timestamping import verify_token
+
+        results: list[dict] = []
+        for e in self.list_entries():
+            b = e.business or {}
+            token_rel = b.get("ts_token")
+            if not token_rel:
+                continue
+            row: dict = {"doc_id": e.doc_id, "token": token_rel, "status": "unbekannt"}
+            results.append(row)
+            token_path = self.root / token_rel
+            if not token_path.is_file():
+                row["error"] = f"Token-Datei fehlt: {token_rel}"
+                continue
+            xml_bytes = self.get_blob(e.sha256)
+            if xml_bytes is None:
+                row["error"] = f"Beleg-Blob fehlt: {e.sha256[:12]}…"
+                continue
+            v = verify_token(
+                token_path.read_bytes(), xml_bytes,
+                trust_roots=trust_roots, check_revocation=check_revocation,
+            )
+            row["signature_ok"] = v.signature_ok
+            row["imprint_ok"] = v.hash_match
+            row["chain_ok"] = v.chain_ok
+            row["revocation"] = v.revocation
+            if (
+                v.hash_match is False
+                or v.signature_ok is False
+                or v.chain_ok is False
+                or v.revocation == "revoked"
+            ):
+                row["status"] = "failed"
+            elif (
+                v.hash_match is None
+                or v.error
+                or (trust_roots is not None and v.chain_ok is None)
+                or v.revocation == "unbekannt"
+            ):
+                row["status"] = "unbekannt"
+            else:
+                row["status"] = "ok"
+            details = [d for d in (v.error, v.chain_detail, v.revocation_detail) if d]
+            if details:
+                row["detail"] = "; ".join(details)
+        return results
 
     def store(
         self,

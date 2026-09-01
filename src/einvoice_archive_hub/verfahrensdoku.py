@@ -8,6 +8,7 @@ auditfähig (Markdown, optional in PDF-Bundles kopierbar).
 """
 from __future__ import annotations
 
+import os
 import platform
 import sys
 from datetime import datetime, timezone
@@ -75,6 +76,18 @@ def generate_verfahrensdoku(
     ]
     sig_quote = f"{len(ts_sig_ok)}/{len(ts_entries)}" if ts_entries else "0/0"
 
+    # Konfiguration der Zeitstempel-Tiefenprüfung (M3b): Die Ketten-/Widerrufs-
+    # prüfung läuft bei `eah archive verify --tsa` (Trust-Anker via Flag oder
+    # EAH_TSA_TRUST_ROOTS), nicht bei der Aufnahme — daher wird hier die
+    # Konfiguration dokumentiert, nicht ein flüchtiges Prüfergebnis.
+    trust_anchors = [
+        p for p in (os.environ.get("EAH_TSA_TRUST_ROOTS") or "").split(os.pathsep)
+        if p.strip()
+    ]
+    revocation_enabled = (os.environ.get("EAH_TSA_CHECK_REVOCATION") or "").strip().lower() in (
+        "1", "true", "yes",
+    )
+
     dates = sorted((e.business or {}).get("issue_date") or "" for e in entries if e.business)
     date_range = f"{dates[0]} bis {dates[-1]}" if dates else "—"
 
@@ -108,6 +121,11 @@ def generate_verfahrensdoku(
         "- Beweisgrenze: Chain belegt Integrität ab Aufnahmezeit; Unabhängigkeit der Aufnahmezeit nur mit Zeitstempeln",
         f"- Zeitstempel-Quote: {ts_quote} (RFC 3161)",
         f"- Zeitstempel-Signaturprüfung (CMS, gegen im Token enthaltenes TSA-Zertifikat): {sig_quote} OK",
+        f"- Zeitstempel-Zertifikatskette: {'konfiguriert — ' + str(len(trust_anchors)) + ' Trust-Anker (EAH_TSA_TRUST_ROOTS)' if trust_anchors else 'keine Trust-Anker konfiguriert — Ketten-Ergebnis ist ohne Anker unbekannt (niemals still ok)'}",
+        f"- Zeitstempel-Widerrufsprüfung (CRL/OCSP): {'aktiviert (EAH_TSA_CHECK_REVOCATION)' if revocation_enabled else 'nicht aktiviert'}; Fehler werden als 'unbekannt' gemeldet, niemals als still 'ok'",
+        "- Tiefeprüfung der Zeitstempel (Imprint, CMS, Kette, Widerruf) erfolgt bei "
+        "`eah archive verify --tsa [--tsa-trust-roots …] [--tsa-revocation]` — nicht bei der "
+        "Aufnahme; die Ergebnisse fließen nicht in den append-only Index ein",
         "",
         "## 4. Verwendete Referenz-Ressourcen",
         "",
@@ -137,8 +155,9 @@ def generate_verfahrensdoku(
         "## 7. Ausnahmen und Bekannte Grenzen",
         "",
         "- Keine qualifizierten Zeitstempel (eIDAS) und keine TR-ESOR-Einbettung (Roadmap)",
-        "- TSA-Signaturprüfung nur gegen das im Token enthaltene TSA-Zertifikat; "
-        "vollständige Zertifikatskette/OCSP/CRL bleibt Roadmap (siehe timestamping.py)",
+        "- TSA-Tiefeprüfung (Zertifikatskette, CRL/OCSP) nur opt-in mit konfigurierten "
+        "Trust-Ankern; ohne Anker bleibt das Ketten-Ergebnis 'unbekannt' "
+        "(siehe `eah archive verify --tsa` und timestamping.py)",
         "- Löschungen sind nicht vorgesehen (append-only); Korrekturen erfolgen über Folgebelege",
         "",
         "---",

@@ -73,6 +73,32 @@ def _add_archive(p):
              "referenzierte PDF-Blobs); fehlende/veränderte Blobs werden "
              "mit doc_id und erwartetem SHA-256 gemeldet",
     )
+    verify.add_argument(
+        "--tsa",
+        action="store_true",
+        help="Zusätzlich alle gespeicherten RFC-3161-Zeitstempel prüfen: "
+             "Imprint-Abgleich und CMS-Signatur; mit Trust-Ankern "
+             "(--tsa-trust-roots) auch die Zertifikatskette, mit "
+             "--tsa-revocation auch CRL/OCSP. Fehlgeschlagene Prüfungen "
+             "liefern Exit 1; nicht auswertbare Prüfungen werden als "
+             "UNBEKANNT gemeldet (niemals still ok)",
+    )
+    verify.add_argument(
+        "--tsa-trust-roots",
+        nargs="+", default=None, metavar="PEM",
+        help="Trust-Anker (PEM/DER-Dateien) für die Zeitstempel-"
+             "Zertifikatskettenprüfung. Alternative: EAH_TSA_TRUST_ROOTS "
+             "(Pfadliste, durch os.pathsep getrennt) — das Flag hat Vorrang. "
+             "Ohne Anker bleibt das Ketten-Ergebnis 'unbekannt'.",
+    )
+    verify.add_argument(
+        "--tsa-revocation",
+        action="store_true",
+        help="Widerrufsprüfung der TSA-Zertifikate aktivieren (CRL/OCSP, "
+             "Netzabrufe mit Timeout 10 s). Alternative: "
+             "EAH_TSA_CHECK_REVOCATION=1. Fehler führen zu 'unbekannt', "
+             "niemals zu stillem 'ok'.",
+    )
     sub.add_parser("audit", help="Prüfungs-Bundle exportieren (chain-report + blobs)")
 
     vd = sub.add_parser("vdoku", help="Verfahrensdokumentation (GoBD) automatisch generieren")
@@ -88,6 +114,49 @@ def _add_archive(p):
     q.add_argument("--from", dest="date_from")
     q.add_argument("--to", dest="date_to")
     q.add_argument("--currency")
+
+
+def _tsa_trust_roots_from(args) -> list[str] | None:
+    """Trust-Anker für die TSA-Kettenprüfung: Flag hat Vorrang vor EAH_TSA_TRUST_ROOTS."""
+    if args.tsa_trust_roots is not None:
+        return list(args.tsa_trust_roots)
+    env = os.environ.get("EAH_TSA_TRUST_ROOTS") or ""
+    entries = [p for p in env.split(os.pathsep) if p.strip()]
+    return entries or None
+
+
+def _verify_timestamps_cmd(store, args) -> int:
+    """Prüft gespeicherte Zeitstempel (Imprint, CMS, opt-in Kette/Widerruf).
+
+    Exit 1, wenn mindestens eine Prüfung fehlgeschlagen ist; UNBEKANNT
+    (nicht auswertbar) wird gemeldet, ist aber kein Exit-Code-Bruch —
+    nie eine still durchgefallene Prüfung.
+    """
+    roots = _tsa_trust_roots_from(args)
+    revocation = args.tsa_revocation or _env_flag("EAH_TSA_CHECK_REVOCATION")
+    results = store.verify_timestamps(trust_roots=roots, check_revocation=revocation)
+    if not results:
+        print("TSA: keine Zeitstempel im Archiv")
+        return 0
+
+    marks = {"ok": "OK", "unbekannt": "UNBEKANNT", "failed": "FEHLER"}
+    counts = {"ok": 0, "unbekannt": 0, "failed": 0}
+    for r in results:
+        status = r["status"]
+        counts[status] += 1
+        detail = f"  {r['detail'][:160]}" if r.get("detail") else (
+            f"  {r['error'][:160]}" if r.get("error") else ""
+        )
+        print(f"[TSA {marks[status]:9}] {r['doc_id']}{detail}")
+
+    n = len(results)
+    chain_line = f"Kette {'OK' if roots else 'unbekannt (keine Trust-Anker konfiguriert)'}"
+    print(
+        f"TSA-Quote: {counts['ok']}/{n} OK, {counts['unbekannt']} unbekannt, "
+        f"{counts['failed']} fehlgeschlagen; Signatur/Kette/Widerruf: {chain_line}"
+        f"{'; Widerrufsprüfung aktiviert' if revocation else ''}"
+    )
+    return 1 if counts["failed"] else 0
 
 
 def _cmd_archive(args) -> int:
@@ -168,7 +237,10 @@ def _cmd_archive(args) -> int:
     if args.op == "verify":
         ok, err = store.verify_chain(deep=args.deep)
         print("Chain OK" if ok else f"CHAIN FEHLER: {err}")
-        return 0 if ok else 1
+        rc = 0 if ok else 1
+        if args.tsa:
+            rc = max(rc, _verify_timestamps_cmd(store, args))
+        return rc
 
     if args.op == "audit":
         out = store.export_audit_bundle(Path(args.root) / "audit-bundle")
