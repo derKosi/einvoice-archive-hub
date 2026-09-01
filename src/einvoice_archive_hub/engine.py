@@ -163,11 +163,19 @@ class ValidationEngine:
         except etree.LxmlError as exc:
             findings.append(Finding("fatal", "xsd", f"XSD-Fehler: {exc}", scenario=scenario.name))
 
-        # 2) Schematron(s) via SaxonC
+        # 2) Schematron(s) via SaxonC — das Dokument wird EINMAL für alle
+        # Schematron-Läufe geparst (kompilierte Stylesheets kommen aus dem
+        # Cache; siehe _xslt_executable/_saxon_processor).
+        try:
+            node = self._saxon_processor().parse_xml(xml_text=xml_bytes.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            node = None
+            findings.append(Finding("fatal", "system", f"XML für SaxonC nicht parsbar: {exc}", scenario=scenario.name))
         for sch_rel in scenario.schematrons:
+            if node is None:
+                break
             try:
                 exe = self._xslt_executable(sch_rel)
-                node = self._saxon_processor().parse_xml(xml_text=xml_bytes.decode("utf-8"))
                 svrl = exe.transform_to_string(xdm_node=node)
                 findings.extend(self._parse_svrl(svrl, scenario.name))
             except Exception as exc:  # noqa: BLE001

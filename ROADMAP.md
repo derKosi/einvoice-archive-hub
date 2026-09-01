@@ -35,4 +35,4 @@
 ## v1.0 — White-Label-Embedding
 - [x] Python-SDK + OpenAPI-Spec der Web-API (v0.3 ausgeliefert: client.py, openapi.json)
 - [ ] On-Prem-Paketierung (Docker Compose), Lizenzschlüssel
-- [ ] Performance: SaxonC-Pooling, Bulk-Ingest ≥ 100 Belege/min
+- [x] Performance: SaxonC-Pooling (Processor + kompilierte XSLTs pro Engine gecacht, Dokument wird einmal statt je Schematron geparst) — Bulk 6.800–7.200 Belege/min, siehe docs/benchmark-results.md

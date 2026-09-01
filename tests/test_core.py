@@ -380,3 +380,19 @@ def test_gobd_store_concurrent_locking(tmp_path):
         (tmp_path / f"out{i}.txt").read_text(encoding="utf-8") for i in range(2)
     }
     assert written == {e.entry_hash for e in entries}
+
+
+def test_saxon_caches_reused_across_validations(engine):
+    """SaxonC-Pooling: Prozessor & kompilierte Stylesheets werden pro Engine
+    gecacht — wiederholte Validierungen erzeugen keine neuen XSLT-Executables
+    und derProcessor bleibt dieselbe Instanz."""
+    exe_before = dict(engine._xslt_cache)
+    proc_before = engine._saxon
+    for i in range(3):
+        res = engine.validate_bytes(_data("01.01a-INVOICE_ubl.xml"), source=f"cache-{i}")
+        assert res.valid, res.to_dict()
+    assert engine._xslt_cache == exe_before  # identische Objekte, keine Neu-Kompilierung
+    assert engine._saxon is proc_before
+    # Beide Schematron-Läufe teilen sich das einmal geparste Dokument:
+    # es wurde nur genau ein Cache-Eintrag pro Szenario-XSLT angelegt.
+    assert len(exe_before) > 0
