@@ -1,0 +1,52 @@
+# AGENTS.md — Hinweise für Agent-Sessions
+
+## Projektprofil
+
+XML-natives E-Rechnungsarchiv für XRechnung 3.0.2 / EN16931. Kernthese: Ab der
+E-Rechnungspflicht (Ausstellungspflicht generell ab 2028) archiviert das Finanzamt
+gegen Strukturdaten — PDF-only-Archivierung verliert die maschinenlesbare Datenlage.
+Dieses Modul archiviert das **Original-XML** als primären Beweisträger (GoBD-konform).
+
+Komponenten: KoSIT-äquivalente Validierung (XSD via lxml + Schematron via SaxonC-HE,
+**ohne Java**), ZUGFeRD-Ingest (PDF/A-3), RFC-3161-Zeitstempel, GoBD-Hash-Chain-Store,
+Struktur-Index (UBL & CII), offizieller KoSIT-Viewer, Web-UI, CLI (`eah`), Python-SDK,
+Z7/GDPdU-Export, Benchmark.
+
+## Struktur
+
+- `src/einvoice_archive_hub/` — Kern: `engine.py` (Validierung), `gobd.py` (Store),
+  `timestamping.py` (TSA/OCSP/CRL), `indexer.py`, `z7export.py`, `zugferd.py`,
+  `verfahrensdoku.py`, `webui.py`, `cli.py`, `client.py` (SDK), `benchmark.py`
+- `dotnet/` — .NET-Bindung (Multi-Targeting)
+- `tests/` — pytest; TSA-Kette testet offline gegen eine Mini-PKI
+- `scripts/vendor_resources.py` — **muss einmalig laufen**: vendor't die offiziellen
+  KoSIT/XRechnung-Referenz-Ressourcen (Quellen & Lizenzen: `NOTICE.md`)
+- `data/kosuit-testsuite/` — Testbelege; `docs/` — u. a. Benchmark-Ergebnisse,
+  `docs/deploy-docker.md`
+
+## Setup / Test
+
+```bash
+python3 -m venv .venv && ./.venv/bin/pip install -e '.[dev]'
+python3 scripts/vendor_resources.py          # einmalig, vor ersten Tests
+./.venv/bin/python -m pytest                 # 75+ Tests
+./.venv/bin/ruff check src tests             # Lint
+```
+
+Python ≥ 3.9 (`pyproject.toml`). CLI-Beispiele siehe README-Quickstart
+(`eah validate / archive put / query / verify / audit / vdoku / export-z7 / serve`).
+
+## Kritische Regeln
+
+- **Hash-Chain ist append-only**: Blobs (SHA-256) und JSONL-Index niemals manuell
+  editieren, nachträglich sortieren oder Zeilen löschen — das zerstört die
+  Tamper-Evidenz. Invalide Belege werden dennoch archiviert (Idempotenz per Key).
+- **Vendor'd Referenz-Ressourcen**: `scripts/vendor_resources.py` lädt externe
+  Ressourcen; Lizenzen/Quellen zwingend in `NOTICE.md` pflegen, nichts hand-editieren.
+- **Severity-Modell wie KoSIT**: Muss-Regeln = Fehler, Soll-/Info-Regeln = Warnung —
+  nicht "verbessern".
+- `eah archive … put` gibt Exit 1 zurück, wenn mindestens ein Beleg invalid ist
+  (CI-Gate-Signal) — Verhalten nicht ändern.
+- Benchmark-Zahlen in `docs/benchmark-results.md` halten (aktuell: 1.354 Belege/min).
+- Revocation-Prüfung (OCSP/CRL) ist worst-of-Aggregation; Fehler → "unbekannt",
+  niemals still "ok" (siehe Commit d8e8e39).

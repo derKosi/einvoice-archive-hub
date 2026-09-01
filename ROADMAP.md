@@ -14,7 +14,7 @@
 - [ ] TSA-Zertifikatskette bis zur Vertrauenswurzel + OCSP/CRL-Revokationsprüfung (ergänzt die CMS-Signaturprüfung um "offizielle" TSA-Identität)
 - [x] Verfahrensdokumentation automatisch generiert aus Store-Metadaten (`eah … vdoku`)
 - [ ] TR-ESOR ARS/Evidence-Records (X-ArchivE-Rechnung-Anlehnung)
-- [ ] Z7-Datenzugriff-Export (GDPdU-konformes CSV/DSC-Format)
+- [x] Z7-Datenzugriff-Export (GDPdU-konformes CSV/DSC-Format; ausgeliefert in v0.3, siehe unten)
 
 ## v0.3 — Connector-Layer & Operationalisierung (teilweise done)
 - [x] Z7/GDPdU-Export (`eah … export-z7`: index.xml + CSV + Belege + SHA256SUMS)
