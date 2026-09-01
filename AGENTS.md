@@ -16,7 +16,7 @@ Z7/GDPdU-Export, Benchmark.
 
 - `src/einvoice_archive_hub/` — Kern: `engine.py` (Validierung), `gobd.py` (Store),
   `timestamping.py` (TSA/OCSP/CRL), `indexer.py`, `z7export.py`, `zugferd.py`,
-  `verfahrensdoku.py`, `webui.py`, `cli.py`, `client.py` (SDK), `benchmark.py`
+  `webhooks.py`, `verfahrensdoku.py`, `webui.py`, `cli.py`, `client.py` (SDK), `benchmark.py`
 - `dotnet/` — .NET-Bindung (Multi-Targeting)
 - `tests/` — pytest; TSA-Kette testet offline gegen eine Mini-PKI
 - `scripts/vendor_resources.py` — **muss einmalig laufen**: vendor't die offiziellen
@@ -50,3 +50,12 @@ Python ≥ 3.9 (`pyproject.toml`). CLI-Beispiele siehe README-Quickstart
 - Benchmark-Zahlen in `docs/benchmark-results.md` halten (aktuell: 1.354 Belege/min).
 - Revocation-Prüfung (OCSP/CRL) ist worst-of-Aggregation; Fehler → "unbekannt",
   niemals still "ok" (siehe Commit d8e8e39).
+- **Mandanten** (`--tenant`/`EAH_TENANT`): Mandanten-Roots sind vollständig
+  isolierte Archive (eigene Blobs/Index/Chain) — niemals einen gemeinsamen
+  Index einführen. Bestands-Root ohne Tenant bleibt gültig (keine Migration).
+- **Webhooks** (`webhooks.py`, Config `webhooks.json` im Root): strikt
+  fail-open — Versandfehler dürfen den Ingest NIEMALS scheitern lassen, müssen
+  aber sichtbar bleiben (CLI-Zeile, `webhooks`-Feld im Ingest-Response).
+  Signatur: HMAC-SHA256 über `<ts>.<body>`; Dedup-Treffer lösen kein Event aus.
+- Keine neuen Third-Party-Dependencies ohne Absprache (Webhooks/Benchmark
+  laufen bewusst stdlib-only).
