@@ -47,7 +47,7 @@ Python ≥ 3.9 (`pyproject.toml`). CLI-Beispiele siehe README-Quickstart
   nicht "verbessern".
 - `eah archive … put` gibt Exit 1 zurück, wenn mindestens ein Beleg invalid ist
   (CI-Gate-Signal) — Verhalten nicht ändern.
-- Benchmark-Zahlen in `docs/benchmark-results.md` halten (aktuell: 1.354 Belege/min).
+- Benchmark-Zahlen in `docs/benchmark-results.md` halten (aktuell: ~7.000 Belege/min nach Doppel-Parse-Fix, siehe docs/benchmark-results.md).
 - Revocation-Prüfung (OCSP/CRL) ist worst-of-Aggregation; Fehler → "unbekannt",
   niemals still "ok" (siehe Commit d8e8e39).
 - **Mandanten** (`--tenant`/`EAH_TENANT`): Mandanten-Roots sind vollständig
