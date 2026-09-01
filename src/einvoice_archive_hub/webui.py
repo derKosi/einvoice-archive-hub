@@ -7,23 +7,61 @@ Endpoints:
   GET  /blob/<sha256>.xml    -> Original-XML
   GET  /api/entries          -> JSON-Liste (mit denselben Filtern)
   POST /api/ingest           -> XML- oder PDF-Body hochladen (speichert im Archiv)
+  POST /api/validate         -> Validate-only (Report ohne Archivierung)
+  GET  /healthz              -> Liveness-Probe: {"status":"ok"} (ohne Auth)
+
+Härtung (opt-in, Defaults unverändert):
+  Bearer-Auth (--token / EAH_TOKEN) → alle Endpunkte verlangen
+  `Authorization: Bearer …`, sonst 401 — einzige Ausnahme: GET /healthz
+  (Liveness-Probe für Container-Healthchecks, keine Metadaten, keine
+  Archivinfos); Request-Bodies sind auf
+  MAX_BODY_BYTES (25 MB) begrenzt (413); opt-in Access-Log
+  (--access-log / EAH_ACCESS_LOG=1) schreibt access-log.jsonl in den
+  Archiv-Root.
 """
 from __future__ import annotations
 
+import hmac
 import html
 import json
 import re
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .engine import ValidationEngine
 from .gobd import ArchiveStore
 from .indexer import extract_business
 
+# Hartes Request-Body-Limit (DoS-Schutz): 25 MB — prüft früh den
+# Content-Length-Header und kappen zusätzlich das tatsächliche Lesen.
+MAX_BODY_BYTES = 25 * 1024 * 1024
+ACCESS_LOG_NAME = "access-log.jsonl"
+
 
 def _esc(v) -> str:
     return html.escape(str(v) if v is not None else "")
+
+
+def _filename_from_disposition(disp: str | None) -> str | None:
+    """Extrahiert den Dateinamen aus einem Content-Disposition-Header.
+
+    Unterstützt filename="…", filename=… und RFC-5987 filename*=UTF-8''…;
+    None, wenn kein Name angegeben ist — der Fallback (Stem des
+    Eintrags-Dateinamens + .pdf) übernimmt dann store().
+    """
+    if not disp:
+        return None
+    m = re.search(r"filename\*\s*=\s*(?:utf-8)''([^;]+)", disp, re.IGNORECASE)
+    if m:
+        return unquote(m.group(1).strip().strip('"')) or None
+    m = re.search(r'filename\s*=\s*"([^"]*)"', disp, re.IGNORECASE)
+    if m:
+        return m.group(1) or None
+    m = re.search(r"filename\s*=\s*([^;\s]+)", disp, re.IGNORECASE)
+    if m:
+        return m.group(1) or None
+    return None
 
 
 def _fmt_amount(v) -> str:
@@ -33,7 +71,20 @@ def _fmt_amount(v) -> str:
         return _esc(v)
 
 
-def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
+def build_server(
+    root: str,
+    host: str = "127.0.0.1",
+    port: int = 8731,
+    token: str | None = None,
+    access_log: bool = False,
+    max_body_bytes: int = MAX_BODY_BYTES,
+) -> HTTPServer:
+    """Baut den HTTPServer (bind inklusive), startet aber noch nichts.
+
+    Für Tests/Embedding nützlich: mit port=0 bekommt man einen freien
+    Port (srv.server_address[1]) und kann serve_forever() selbst in
+    einem Thread starten — ohne sleep-basiertes Warten auf Fixed-Ports.
+    """
     store = ArchiveStore(root)
     engine = ValidationEngine()
     try:
@@ -43,13 +94,92 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
     except FileNotFoundError:
         renderer = None
 
+    log_path = store.root / ACCESS_LOG_NAME
+
+    def _write_access_log(method: str, path: str, status: int,
+                          bytes_out: int, remote: str, authed: bool) -> None:
+        """Append-only JSONL im Archiv-Root; Fehler sind best-effort."""
+        if not access_log:
+            return
+        try:
+            rec = {
+                "ts": datetime.now(timezone.utc)
+                    .isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                "method": method,
+                "path": path,
+                "status": status,
+                "bytes_out": bytes_out,
+                "remote": remote,
+                "auth": authed,
+            }
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:  # noqa: BLE001 — Log darf den Server nie crashen
+            pass
+
     class Handler(BaseHTTPRequestHandler):
-        def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8"):
+        timeout = 60  # begrenzt hängende Verbindungen (inkl. kapptem Body-Lesen)
+
+        def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8",
+                  extra_headers: dict | None = None):
+            # Access-Log VOR dem Response-Senden: Sobald der Client die
+            # Antwort liest, ist der Eintrag sicher geflusht.
+            _write_access_log(
+                self.command, self.path, code, len(body),
+                self.client_address[0], getattr(self, "_authed", False),
+            )
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
+
+        def _authorized(self) -> bool:
+            """True, wenn kein Token konfiguriert ist oder der Bearer passt."""
+            if not token:
+                return True
+            auth = self.headers.get("Authorization") or ""
+            if auth.startswith("Bearer "):
+                supplied = auth[len("Bearer "):].strip()
+                if supplied and hmac.compare_digest(supplied, token):
+                    return True
+            return False
+
+        def _send_unauthorized(self):
+            self._authed = False
+            self._send(
+                401,
+                json.dumps({"error": "Authentifizierung erforderlich: Authorization: Bearer <token>"}).encode("utf-8"),
+                "application/json",
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        def _read_body(self) -> bytes | None:
+            """Request-Body einlesen, hart auf max_body_bytes begrenzt.
+
+            Content-Length > Limit → None (413), ohne den Body zu lesen.
+            Fehlender/manipulierter Header → Lesen bei Limit+1 gekappt.
+            None bedeutet immer: Limit überschritten (→ 413).
+            """
+            try:
+                length = int(self.headers.get("Content-Length") or -1)
+            except ValueError:
+                length = -1
+            try:
+                if length > max_body_bytes:
+                    return None
+                if length > 0:
+                    return self.rfile.read(length)
+                if length == 0:
+                    return b""
+                # Kein/ungültiger Content-Length-Header: gekappt lesen
+                # (Body endet bei HTTP/1.0 am Connection-Ende).
+                body = self.rfile.read(max_body_bytes + 1)
+            except OSError:  # inkl. socket.timeout — Verbindung weg
+                return b""
+            return None if len(body) > max_body_bytes else body
 
         def _filters(self, qs) -> dict:
             return {
@@ -80,6 +210,22 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
 
         def do_GET(self):  # noqa: N802
             u = urlparse(self.path)
+
+            # Einzige Auth-Ausnahme: Liveness-Probe (z. B. Docker
+            # HEALTHCHECK). Mit aktiviertem Token bekäme der Healthcheck
+            # sonst 401 und der Container würde fälschlich als unhealthy
+            # gelten. Antwortet bewusst ohne Archiv-/Metadaten-Auskunft;
+            # strikter Pfad-Match — /healthz/ und alles andere bleiben
+            # vollständig hinter dem Auth-Gate.
+            if u.path == "/healthz":
+                self._authed = bool(token) and self._authorized()
+                self._send(200, b'{"status":"ok"}', "application/json")
+                return
+
+            if not self._authorized():
+                self._send_unauthorized()
+                return
+            self._authed = bool(token)
             parts = u.path.strip("/").split("/")
             qs = parse_qs(u.query)
 
@@ -134,7 +280,7 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
                     self._send(404, _error_page("Eintrag nicht gefunden"), )
                     return
                 b = entry.business or {}
-                rows = "".join(
+                biz_rows = "".join(
                     f"<tr><th>{_esc(k)}</th><td>{_esc(v)}</td></tr>"
                     for k, v in sorted(b.items())
                 )
@@ -147,7 +293,7 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
                     f"<tr><th>validierung</th><td>{'<span class=ok>OK</span>' if entry.valid else '<span class=bad>FEHLER</span>'} ({entry.finding_count} Findings)</td></tr>"
                 )
                 blob_link = f"<p><a href=\"/blob/{entry.sha256}.xml\">Original-XML herunterladen</a></p>" if store.get_blob(entry.sha256) else ""
-                page = _ENTRY_PAGE.replace("{{rows}}", meta + rows).replace("{{doc_id}}", _esc(entry.doc_id)).replace("{{blob_link}}", blob_link)
+                page = _ENTRY_PAGE.replace("{{rows}}", meta + biz_rows).replace("{{doc_id}}", _esc(entry.doc_id)).replace("{{blob_link}}", blob_link)
                 self._send(200, page.encode("utf-8"))
                 return
 
@@ -189,9 +335,23 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
             self._send(404, _error_page("Nicht gefunden"))
 
         def do_POST(self):  # noqa: N802
+            if not self._authorized():
+                self._send_unauthorized()
+                return
+            self._authed = bool(token)
+
             u = urlparse(self.path)
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
+            body = self._read_body()
+            if body is None:
+                self._send(
+                    413,
+                    json.dumps(
+                        {"error": f"Request-Body zu groß (Limit: {max_body_bytes} Bytes)"},
+                        ensure_ascii=False,
+                    ).encode("utf-8"),
+                    "application/json",
+                )
+                return
 
             if u.path == "/api/validate":
                 """Validate-only: prüft ohne zu archivieren (Sende-Preview, CI-Gate)."""
@@ -202,7 +362,7 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
                     from .zugferd import extract_from_pdf
 
                     zx = extract_from_pdf(body)
-                    if not zx.has_xml:
+                    if not zx.has_xml or zx.xml_bytes is None:
                         self._send(422, json.dumps({"error": "Kein E-Rechnungs-XML im PDF", "details": zx.errors}, ensure_ascii=False).encode(), "application/json")
                         return
                     body = zx.xml_bytes
@@ -240,19 +400,26 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
                 self._send(400, json.dumps({"error": "leerer Body"}).encode(), "application/json")
                 return
 
-            pdf_meta = None
+            pdf_bytes = None
+            pdf_filename = None
             if ctype == "application/pdf" or body[:5] == b"%PDF-":
                 from .zugferd import extract_from_pdf
 
                 zx = extract_from_pdf(body)
-                if not zx.has_xml:
+                if not zx.has_xml or zx.xml_bytes is None:
                     self._send(
                         422,
                         json.dumps({"error": "Kein E-Rechnungs-XML im PDF", "details": zx.errors}, ensure_ascii=False).encode(),
                         "application/json",
                     )
                     return
-                pdf_meta = {"pdf_sha256": zx.pdf_sha256}
+                # PDF-Retention: Original-PDF-Bytes gehen mit in den Store
+                # (SHA-256-Blob blobs/<sha>.pdf, Metadaten-Konvention
+                # pdf_sha256/pdf_blob/pdf_filename — siehe ArchiveStore.store).
+                pdf_bytes = body
+                pdf_filename = _filename_from_disposition(
+                    self.headers.get("Content-Disposition")
+                )
                 body = zx.xml_bytes
 
             try:
@@ -262,11 +429,16 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
                 return
 
             biz = extract_business(body)
-            if pdf_meta:
-                biz.update(pdf_meta)
+            # Content-Disposition-Dateiname auch für reines XML übernehmen
+            # (Fallback wie bisher: "upload.xml").
+            xml_filename = (
+                _filename_from_disposition(self.headers.get("Content-Disposition"))
+                or "upload.xml"
+            )
             entry = store.store(
-                body, res, business=biz, filename="upload.xml",
+                body, res, business=biz, filename=xml_filename,
                 render_view=renderer is not None, engine=renderer,
+                pdf_bytes=pdf_bytes, pdf_filename=pdf_filename,
             )
             self._send(
                 200,
@@ -276,7 +448,7 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
                         "valid": entry.valid,
                         "scenario": entry.scenario,
                         "findings": len(res.findings),
-                        "business": biz,
+                        "business": entry.business,
                         "view_url": f"/doc/{entry.doc_id}" if (entry.business or {}).get("view") else None,
                     },
                     ensure_ascii=False, indent=2,
@@ -287,8 +459,34 @@ def run_server(root: str, host: str = "127.0.0.1", port: int = 8731):
         def log_message(self, fmt, *a):  # ruhig halten
             pass
 
-    server = HTTPServer((host, port), Handler)
-    print(f"einvoice-archive-hub Web-UI: http://{host}:{port}  (Archiv: {root})")
+    return HTTPServer((host, port), Handler)
+
+
+def run_server(
+    root: str,
+    host: str = "127.0.0.1",
+    port: int = 8731,
+    token: str | None = None,
+    access_log: bool = False,
+    max_body_bytes: int = MAX_BODY_BYTES,
+):
+    """Startet die Web-UI (blockierend).
+
+    token:      gesetzt → Bearer-Auth Pflicht auf ALLEN Endpunkten mit
+                einer Ausnahme: GET /healthz (Liveness-Probe) bleibt
+                auth-frei (401 + WWW-Authenticate: Bearer bei fehlendem/
+                falschem Token auf allen anderen Endpunkten).
+    access_log: True → append-only JSONL access-log.jsonl im Archiv-Root
+                (ts, method, path, status, bytes_out, remote, auth).
+    max_body_bytes: Request-Body-Limit (Default MAX_BODY_BYTES = 25 MB),
+                Überschreitung → 413.
+    """
+    server = build_server(
+        root, host, port,
+        token=token, access_log=access_log, max_body_bytes=max_body_bytes,
+    )
+    auth_note = "mit Bearer-Auth" if token else "ohne Auth"
+    print(f"einvoice-archive-hub Web-UI: http://{host}:{port}  (Archiv: {root}, {auth_note})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -300,7 +498,7 @@ def _error_page(msg: str) -> bytes:
         "<!doctype html><html lang=de><meta charset=utf-8><title>Fehler</title>"
         "<style>body{font-family:sans-serif;margin:3rem}a{color:#0a5}</style>"
         f"<h1>Fehler</h1><p>{_esc(msg)}</p><p><a href='/'>Zurück zur Übersicht</a></p></html>"
-    ).encode("utf-8")
+    ).encode()
 
 
 _PAGE = """<!doctype html>

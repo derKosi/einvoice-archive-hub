@@ -1,43 +1,77 @@
 name: CI
 
-# Bewusst KEINE Automatik bei jedem Commit/Push/PR.
-# Läuft nur: (1) bei Tag-Push (v*), (2) manuell via GitHub-UI
-# (Actions -> CI -> Run workflow) oder `gh workflow run ci.yml`.
+# Trigger:
+# (1) pull_request auf main: pytest + ruff + mypy (3.9 und 3.12)
+# (2) Tag-Push (v*) und manuell via GitHub-UI (Actions -> CI -> Run
+#     workflow) oder `gh workflow run ci.yml`: pytest
+#
+# Bewusst KEINE Automatik bei jedem Commit/Push auf main.
 on:
   push:
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - "main"
   workflow_dispatch:
 
 jobs:
+  # Bisheriger Tag-/Dispatch-Job (unverändertes Verhalten).
   test:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch KoSIT validator configuration bundle
-        run: |
-          curl -sSLo /tmp/vc.zip \
-            https://github.com/itplr-kosit/validator-configuration-xrechnung/releases/download/v2026-01-31/xrechnung-3.0.2-validator-configuration-2026-01-31.zip
-          mkdir -p ref-validator-config-bundle
-          cd ref-validator-config-bundle && unzip -o -q /tmp/vc.zip && cd ..
-
-      - name: Clone KoSIT visualization & testsuite
-        run: |
-          git clone --depth 1 https://github.com/itplr-kosit/xrechnung-visualization.git ref-xrechnung-visualization
-          git clone --depth 1 https://github.com/itplr-kosit/xrechnung-testsuite.git ref-xrechnung-testsuite
-
+      # HINWEIS: Kein Download der KoSIT-Ressourcen nötig —
+      # third_party/ (KoSIT-Validator-Konfiguration v2026-01-31,
+      # XRechnung-Visualization) und data/kosuit-testsuite/ sind
+      # committed (116 + 5 Dateien) und von checkout abgedeckt. Das
+      # früher hier stehende vendor-Setup war doppelt redundant:
+      # scripts/vendor_resources.py sucht seine Quellen im
+      # ÜBERGEORDNETEN Verzeichnis (PARENT/ref-*), die Workflow-Schritte
+      # legten sie aber im Workspace-Root ab — der Vendor-Schritt war
+      # also ein No-op, und die Tests nutzen ohnehin die committed
+      # Ressourcen (empirisch verifiziert: vendor-Lauf ohne Quellen
+      # = exit 0, 0 geänderte Dateien; Tests grün).
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Vendor resources
-        run: python3 scripts/vendor_resources.py
 
       - name: Install
         run: |
           python -m pip install --upgrade pip
           pip install -e '.[dev]'
+
+      - name: Test
+        run: pytest
+
+  # Neuer PR-Job: Tests + Lint + Typcheck (Minimum 3.9 = requires-python,
+  # plus 3.12 wie im Docker-Image).
+  pr-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[dev]'
+
+      - name: Lint (ruff)
+        run: ruff check src tests
+
+      - name: Typecheck (mypy)
+        run: mypy src
 
       - name: Test
         run: pytest

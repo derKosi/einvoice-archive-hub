@@ -8,14 +8,13 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from lxml import etree
-
 from saxonche import PySaxonProcessor
 
-from . import specs
+from . import resources, specs
 
 
 @dataclass
@@ -53,25 +52,20 @@ class ValidationEngine:
     """
 
     def __init__(self, base_dir: str | Path | None = None):
-        self.base_dir = Path(base_dir) if base_dir else self._discover_base_dir()
+        # Zentrale Discovery (resources.find_third_party) wirft bei fehlenden
+        # Ressourcen eine klare FileNotFoundError inkl. Pfadliste; bei
+        # explizit übergebenem base_dir bleibt das Verhalten wie bisher.
+        self.base_dir = Path(base_dir) if base_dir else resources.find_third_party().parent
         self.tp = self.base_dir / "third_party" / "koosit-validator-config"
         if not self.tp.exists():
             raise FileNotFoundError(
                 f"third_party/koosit-validator-config fehlt unter {self.base_dir}. "
-                "Bitte vendor-Skript ausführen: python scripts/vendor_resources.py"
+                "Bitte vendor-Skript ausführen: python scripts/vendor_resources.py "
+                f"(oder {resources.ENV_VAR} setzen)."
             )
         self._xsd_cache: dict[str, etree.XMLSchema] = {}
         self._saxon: PySaxonProcessor | None = None
         self._xslt_cache: dict[str, object] = {}
-
-    @staticmethod
-    def _discover_base_dir() -> Path:
-        # Paket liegt in src/…; Repo-Wurzel ist zwei Ebenen darüber.
-        here = Path(__file__).resolve()
-        for candidate in (here.parents[2], here.parents[1], Path.cwd()):
-            if (candidate / "third_party" / "koosit-validator-config").exists():
-                return candidate
-        return Path.cwd()
 
     # ---------- XSD ----------
 

@@ -8,33 +8,35 @@ auditfähig (Markdown, optional in PDF-Bundles kopierbar).
 """
 from __future__ import annotations
 
-import json
 import platform
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__
-
-TP = Path(__file__).resolve().parents[2] / "third_party"
+from . import __version__, resources
 
 
 def _scan_third_party() -> list[dict]:
-    """Listet die gebündelten Referenz-Ressourcen mit Pfad & Größe."""
+    """Listet die gebündelten Referenz-Ressourcen mit Pfad & Größe.
+
+    Lauter Fehler: Fehlt third_party/, propagiert die FileNotFoundError
+    aus resources.find_third_party() — eine Verfahrensdokumentation ohne
+    belegbare Ressourcen darf nicht still als leere Liste entstehen.
+    """
     items = []
-    if TP.exists():
-        for base in sorted(TP.iterdir()):
-            if not base.is_dir():
-                continue
-            for f in sorted(base.rglob("*")):
-                if f.is_file() and f.suffix.lower() in (".xsl", ".xsd", ".sch", ".css", ".js"):
-                    items.append(
-                        {
-                            "path": str(f.relative_to(TP)),
-                            "size": f.stat().st_size,
-                            "sha256": _file_sha(f),
-                        }
-                    )
+    tp = resources.find_third_party()
+    for base in sorted(tp.iterdir()):
+        if not base.is_dir():
+            continue
+        for f in sorted(base.rglob("*")):
+            if f.is_file() and f.suffix.lower() in (".xsl", ".xsd", ".sch", ".css", ".js"):
+                items.append(
+                    {
+                        "path": str(f.relative_to(tp)),
+                        "size": f.stat().st_size,
+                        "sha256": _file_sha(f),
+                    }
+                )
     return items
 
 
@@ -68,6 +70,10 @@ def generate_verfahrensdoku(
 
     ts_entries = [e for e in entries if (e.business or {}).get("ts_time")]
     ts_quote = f"{len(ts_entries)}/{len(entries)}" if entries else "0/0"
+    ts_sig_ok = [
+        e for e in ts_entries if (e.business or {}).get("ts_signature_ok") is True
+    ]
+    sig_quote = f"{len(ts_sig_ok)}/{len(ts_entries)}" if ts_entries else "0/0"
 
     dates = sorted((e.business or {}).get("issue_date") or "" for e in entries if e.business)
     date_range = f"{dates[0]} bis {dates[-1]}" if dates else "—"
@@ -101,6 +107,7 @@ def generate_verfahrensdoku(
         "- Verfahren: SHA-256 je Blob; je Index-Eintrag Hash über kanonisches JSON inkl. prev_hash (Genesis: 64×0)",
         "- Beweisgrenze: Chain belegt Integrität ab Aufnahmezeit; Unabhängigkeit der Aufnahmezeit nur mit Zeitstempeln",
         f"- Zeitstempel-Quote: {ts_quote} (RFC 3161)",
+        f"- Zeitstempel-Signaturprüfung (CMS, gegen im Token enthaltenes TSA-Zertifikat): {sig_quote} OK",
         "",
         "## 4. Verwendete Referenz-Ressourcen",
         "",
@@ -120,7 +127,7 @@ def generate_verfahrensdoku(
         "",
         f"- Zeitraum der Belege: {date_range}",
         f"- Anzahl Dokumente: {len(entries)}",
-        f"- Archiv-Verzeichnisse: `blobs/` (Original-XML), `views/` (HTML-Ansichten), `index.jsonl`",
+        "- Archiv-Verzeichnisse: `blobs/` (Original-XML), `views/` (HTML-Ansichten), `index.jsonl`",
         "",
         "## 6. Zugriffe und Rollen",
         "",
@@ -130,7 +137,8 @@ def generate_verfahrensdoku(
         "## 7. Ausnahmen und Bekannte Grenzen",
         "",
         "- Keine qualifizierten Zeitstempel (eIDAS) und keine TR-ESOR-Einbettung (Roadmap)",
-        "- TSA-Signatur wird nicht kryptografisch geprüft (Imprint-Abgleich genügt der Verfahrensdokumentation v0.1)",
+        "- TSA-Signaturprüfung nur gegen das im Token enthaltene TSA-Zertifikat; "
+        "vollständige Zertifikatskette/OCSP/CRL bleibt Roadmap (siehe timestamping.py)",
         "- Löschungen sind nicht vorgesehen (append-only); Korrekturen erfolgen über Folgebelege",
         "",
         "---",

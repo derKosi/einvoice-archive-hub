@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "einvoice-archive-hub"
-version = "0.3.0"
+version = "0.4.0"
 description = "XML-native E-Rechnungsarchiv mit XRechnung/EN16931-Validierung, GoBD-Hash-Chain und eingebettetem Dokumenten-Viewer"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -19,13 +19,18 @@ classifiers = [
 ]
 dependencies = [
     "lxml>=4.9",
-    "saxonche>=12.5",
+    # SaxonC-HE 13 (siehe README); Obergrenze <14: SaxonC-Major-Releases
+    # ändern Wheel-/API-Verhalten und werden vor einem Upgrade explizit
+    # gegen die KoSIT-Schematrons getestet (v0.4 ist nur mit 13.x belegt).
+    "saxonche>=13,<14",
     "pypdf>=5",
     "asn1crypto>=1.5",
+    # CMS-Signaturprüfung der RFC-3161-Zeitstempel (timestamping.py)
+    "cryptography>=42",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "reportlab>=4"]
+dev = ["pytest>=7", "reportlab>=4", "ruff>=0.5", "mypy>=1.8"]
 
 [project.scripts]
 eah = "einvoice_archive_hub.cli:main"
@@ -36,3 +41,39 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# Pragmatische Regelmenge: echte Fehler (F/E/W), Import-Ordnung (I),
+# Bugbear-Fallen (B), blinde Excepts (BLE, Stellen mit bewusstem
+# breitem Except haben noqa: BLE001), PyUpgrade-Modernisierungen (UP).
+select = ["E", "W", "F", "I", "B", "BLE", "UP"]
+# E501 bewusst NICHT erzwungen: Der Bestand enthält lange String-Templates
+# (HTML-Views, XPath, Z7-Formatstrings), deren Reformat die erzeugten
+# Bytes verändern würde (z. B. HTML-Views in views/*.html).
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["einvoice_archive_hub"]
+
+[tool.mypy]
+python_version = "3.9"
+# Pragmatisch (nicht strict), aber echte Typos/None-Fehler findend:
+check_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+# Dritt-Bibliotheken ohne (vollständige) Stubs
+module = [
+    "lxml", "lxml.*",
+    "saxonche", "saxonche.*",
+    "asn1crypto", "asn1crypto.*",
+    "pypdf", "pypdf.*",
+    "cryptography", "cryptography.*",
+]
+ignore_missing_imports = true

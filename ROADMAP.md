@@ -10,7 +10,8 @@
 
 ## v0.2 — Compliance-Tiefe (done)
 - [x] ZUGFeRD 2.x / Factur-X-Ingest: XML aus PDF/A-3 extrahieren, validieren, PDF als Leseträger mitspeichern
-- [x] RFC 3161 Zeitstempel (TSA-Anbindung, Default freetsa.org; Token-Ablage + Imprint-Prüfung)
+- [x] RFC 3161 Zeitstempel (TSA-Anbindung, Default freetsa.org via HTTPS; Token-Ablage, Imprint-Prüfung und CMS-Signaturprüfung gegen das im Token enthaltene TSA-Zertifikat)
+- [ ] TSA-Zertifikatskette bis zur Vertrauenswurzel + OCSP/CRL-Revokationsprüfung (ergänzt die CMS-Signaturprüfung um "offizielle" TSA-Identität)
 - [x] Verfahrensdokumentation automatisch generiert aus Store-Metadaten (`eah … vdoku`)
 - [ ] TR-ESOR ARS/Evidence-Records (X-ArchivE-Rechnung-Anlehnung)
 - [ ] Z7-Datenzugriff-Export (GDPdU-konformes CSV/DSC-Format)
@@ -25,7 +26,13 @@
 - [ ] Eingangsordner/E-Mail-Watchers (IMAP) als Ingest-Quellen
 - [ ] DATEV accounting:documents-Weiterleitung valider Belege
 
+## v0.4 — Härtung & Ingest-Robustheit (done)
+- [x] PDF-Retention über alle Ingest-Pfade (CLI + Web-API) inkl. `verify --deep`
+- [x] Tolerantes Laden + Quarantäne für korrupte Index-Zeilen, Dateisperre gegen parallele Schreiber
+- [x] API-Härtung: optionale Bearer-Auth (`--token`/`EAH_TOKEN`), Request-Body-Limit 25 MB (HTTP 413), opt-in Access-Log (JSONL im Archiv-Root)
+- [x] SDK: Content-Disposition mit Dateinamen (pdf_filename beim PDF-, Entry-Dateiname beim XML-Ingest)
+
 ## v1.0 — White-Label-Embedding
-- [ ] Python-SDK + OpenAPI-Spec der Web-API
+- [x] Python-SDK + OpenAPI-Spec der Web-API (v0.3 ausgeliefert: client.py, openapi.json)
 - [ ] On-Prem-Paketierung (Docker Compose), Lizenzschlüssel
 - [ ] Performance: SaxonC-Pooling, Bulk-Ingest ≥ 100 Belege/min

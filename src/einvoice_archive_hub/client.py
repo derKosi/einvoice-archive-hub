@@ -17,6 +17,21 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote
+
+
+def _content_disposition(filename: str) -> str:
+    """Content-Disposition-Headerwert mit Dateiname.
+
+    ASCII-Namen werden gequotet, sonst RFC-5987 (filename*=UTF-8''…)
+    — beide Formen versteht der Web-Server.
+    """
+    try:
+        filename.encode("ascii")
+    except UnicodeEncodeError:
+        return "attachment; filename*=UTF-8''" + quote(filename)
+    safe = filename.replace("\\", "\\\\").replace('"', '\\"')
+    return f'attachment; filename="{safe}"'
 
 
 @dataclass
@@ -60,8 +75,14 @@ class ArchiveClient:
         except urllib.error.HTTPError as e:
             return e.code, e.read()
 
-    def _post(self, path: str, body: bytes, ctype: str) -> tuple[int, bytes]:
-        req = urllib.request.Request(self.base + path, data=body, headers={"Content-Type": ctype}, method="POST")
+    def _post(self, path: str, body: bytes, ctype: str,
+              disposition: str | None = None) -> tuple[int, bytes]:
+        headers = {"Content-Type": ctype}
+        if disposition:
+            # Dateiname mitsenden — der Server nutzt ihn als
+            # pdf_filename (PDF-Ingest) bzw. Entry-Dateinamen (XML-Ingest).
+            headers["Content-Disposition"] = _content_disposition(disposition)
+        req = urllib.request.Request(self.base + path, data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 return r.status, r.read()
@@ -88,7 +109,7 @@ class ArchiveClient:
 
     def ingest_bytes(self, data: bytes, filename: str = "upload.xml") -> IngestResult:
         ctype = "application/pdf" if filename.lower().endswith(".pdf") or data[:5] == b"%PDF-" else "application/xml"
-        status, body = self._post("/api/ingest", data, ctype)
+        status, body = self._post("/api/ingest", data, ctype, disposition=filename)
         if status != 200:
             try:
                 err = json.loads(body).get("error", body.decode("utf-8", "replace"))
@@ -110,7 +131,7 @@ class ArchiveClient:
                 date_from: str | None = None, date_to: str | None = None) -> list[Entry]:
         params = []
         if q:
-            params.append(f"q={urllib.request.quote(q)}")
+            params.append(f"q={quote(q)}")
         if valid is not None:
             params.append(f"valid={'1' if valid else '0'}")
         if date_from:

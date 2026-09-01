@@ -7,4 +7,7 @@ abgelegt und mit einem eingebetteten offiziellen XRechnung-Viewer
 angezeigt.
 """
 
-__version__ = "0.3.0"
+# Single Source of Truth für die Version (statisch, kein
+# importlib.metadata-Zirkelbezug) — cli.py und pyproject.toml
+# halten denselben Wert.
+__version__ = "0.4.0"

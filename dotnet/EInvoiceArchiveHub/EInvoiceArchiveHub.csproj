@@ -1,13 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFrameworks>net8.0;net9.0;net10.0</TargetFrameworks>
     <LangVersion>12</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
 
     <PackageId>EInvoiceArchiveHub</PackageId>
-    <Version>0.3.1</Version>
+    <Version>0.4.0</Version>
     <Authors>derKosi</Authors>
     <Description>XML-natives E-Rechnungsarchiv: .NET-Client für die einvoice-archive-hub API (XRechnung 3.0.2 / EN16931 / ZUGFeRD) — validate-only, Ingest, Strukturdaten-Abfrage, KoSIT-Viewer-URLs.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -16,6 +16,10 @@
     <PackageTags>xrechnung;zugferd;en16931;gobd;e-rechnung;archive;compliance</PackageTags>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="EInvoiceArchiveHub.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="System.Net.Http.Json" Version="8.0.1" />

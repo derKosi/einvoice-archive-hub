@@ -9,28 +9,24 @@ from pathlib import Path
 
 from saxonche import PySaxonProcessor
 
-VIS_DIR = Path("third_party/xrechnung-visualization/src/xsl")
+from . import resources
+
+# Pfad relativ zum third_party/-Root (wird über resources.find_third_party() aufgelöst)
+VIS_DIR = Path("xrechnung-visualization/src/xsl")
 
 
 class HtmlRenderer:
     def __init__(self, base_dir: str | Path | None = None):
-        self.base_dir = Path(base_dir) if base_dir else self._discover()
+        self.base_dir = Path(base_dir) if base_dir else resources.find_third_party()
         self.vis = self.base_dir / VIS_DIR
         if not (self.vis / "xrechnung-html.xsl").exists():
             raise FileNotFoundError(
                 f"XRechnung-Viewer fehlt unter {self.vis}. "
-                "Bitte vendor-Skript ausführen: python scripts/vendor_resources.py"
+                "Bitte vendor-Skript ausführen: python scripts/vendor_resources.py "
+                f"(oder {resources.ENV_VAR} setzen)."
             )
         self._proc: PySaxonProcessor | None = None
         self._cache: dict[str, object] = {}
-
-    @staticmethod
-    def _discover() -> Path:
-        here = Path(__file__).resolve()
-        for candidate in (here.parents[2], here.parents[1], Path.cwd()):
-            if (candidate / VIS_DIR).exists():
-                return candidate
-        return Path.cwd()
 
     def _saxon(self) -> PySaxonProcessor:
         if self._proc is None:

@@ -19,13 +19,13 @@ Rechnung.
 | **Validierungs-Engine** | Routing über CustomizationID/Guideline-ID (identisch zur KoSIT `scenarios.xml` v2026-01-31, XRechnung 3.0.2) → XSD-Validierung (lxml) → Schematron EN16931 + XRechnung (SaxonC-HE, XSLT 2.0, **kein Java nötig**) |
 | **Severity-Modell** | Muss-Regeln = Fehler, Soll-/Info-Regeln (`flag="warning"`/`"information"`) = Warnung — wie der KoSIT-Validator |
 | **ZUGFeRD-Ingest** | PDF/A-3-Container annehmen: eingebettete E-Rechnungs-XML (factur-x.xml/u.ä.) extrahieren, durch die KoSIT-Pipeline validieren, PDF als Leseträger mitarchivieren |
-| **RFC-3161-Zeitstempel** | Opt-in je Dokument: TSA-Anfrage (Default: freetsa.org), Token wird in `timestamps/` abgelegt, Imprint-Abgleich gegen Dokument-Hash; Quote in der Verfahrensdoku |
-| **Auto-Verfahrensdokumentation** | `eah archive … vdoku`: GoBD-VD wird aus dem Live-Systemzustand generiert (Referenz-Ressourcen mit SHA-256, Integritätsstatus, Zeitraum, Zeitstempel-Quote) — nicht als leeres Formular |
+| **RFC-3161-Zeitstempel** | Opt-in je Dokument: TSA-Anfrage (Default: freetsa.org, HTTPS), Token wird in `timestamps/` abgelegt; offline geprüft werden Imprint-Abgleich gegen Dokument-Hash **und** die CMS-Signatur gegen das im Token enthaltene TSA-Zertifikat (vollständige Kette/OCSP/CRL: Roadmap); Quote + Signaturquote in der Verfahrensdoku |
+| **Auto-Verfahrensdokumentation** | `eah archive … vdoku`: GoBD-VD wird aus dem Live-Systemzustand generiert (Referenz-Ressourcen mit SHA-256, Integritätsstatus, Zeitraum, Zeitstempel-Quote inkl. Signaturquote) — nicht als leeres Formular |
 | **GoBD-Archiv-Store** | Content-addressed Blobs (SHA-256), append-only JSONL-Index, **Tamper-evidente Hash-Chain** (Genesis → jeder Eintrag verknüpft den vorherigen), idempotente Aufnahme |
 | **Struktur-Index** | Extraktion von BT-Kernfeldern aus UBL *und* UN/CEFACT CII (Nummer, Datum, Lieferant, Käufer, Leitweg-ID, Netto/USt/Brutto, Währung) → abfragbar & aggregierbar |
 | **Viewer** | Offizieller KoSIT XRechnung-Viewer (Apache-2.0) als eingebettete HTML-Ansicht jedes archivierten Dokuments |
 | **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku/export-z7`, `serve` |
-| **Web-UI** | Stdlib-Server: Übersicht mit Suche/Datums-/Statusfiltern, Upload-Formular (XML & ZUGFeRD-PDF), Detailseiten, Empty/Error-States |
+| **Web-UI** | Stdlib-Server: Übersicht mit Suche/Datums-/Statusfiltern, Upload-Formular (XML & ZUGFeRD-PDF), Detailseiten, Empty/Error-States; optionale Bearer-Auth (`--token`/`EAH_TOKEN`), Body-Limit 25 MB, opt-in Access-Log |
 | **Z7/GDPdU-Export** | `eah … export-z7`: index.xml (dokumentierte Felder, Encoding, Trennzeichen) + rechnungen.csv + Original-XML-Belege + SHA256SUMS + chain-report |
 | **OpenAPI-Spec + SDK** | `openapi.json` (3.1) + `client.py`: Zero-Dependency-Python-Client (ingest/entries/download) |
 | **Docker** | On-Prem-Image (python:3.12-slim), Volume für Archiv, Healthcheck — siehe `docs/deploy-docker.md` |
@@ -69,6 +69,29 @@ python3 scripts/vendor_resources.py
 ./.venv/bin/python -m pytest
 ```
 
+### Web-UI-Server absichern (optional)
+
+Ohne weitere Konfiguration verhält sich der Server exakt wie bisher
+(loopback, keine Auth-Pflicht). Für On-Prem-Deployments:
+
+```bash
+# Bearer-Auth: ALLE Endpunkte (/, /doc, /entry, /blob, /api/*) verlangen
+# dann `Authorization: Bearer <token>`; ohne/falsches Token → 401
+./.venv/bin/eah serve --root ./archives/demo --token "$MEIN_TOKEN"
+#    alternativ: Umgebungsvariable EAH_TOKEN (das Flag hat Vorrang)
+
+# Access-Log (opt-in): append-only JSONL access-log.jsonl im Archiv-Root
+./.venv/bin/eah serve --root ./archives/demo --access-log
+#    alternativ: EAH_ACCESS_LOG=1
+```
+
+- **Auth**: Tokenvergleich konstantzeitig (`hmac.compare_digest`); 401 mit
+  `WWW-Authenticate: Bearer` und JSON-Fehlerkörper.
+- **Body-Limit**: Request-Bodies sind auf **25 MB** begrenzt
+  (Content-Length wird früh geprüft, das Lesen zusätzlich gekappt) → 413.
+- **Access-Log-Felder**: `ts` (ISO-8601 UTC), `method`, `path`, `status`,
+  `bytes_out`, `remote`, `auth`. Schreibfehler im Log stoppen den Server nicht.
+
 ## Architektur
 
 ```
@@ -109,5 +132,5 @@ Ursprungsprojekte — Details in `NOTICE.md`.
 
 ## Status
 
-v0.3.0 — + Z7/GDPdU-Export, OpenAPI/SDK, Docker, Web-UI v2, Benchmark; 26 Tests grün.
+v0.4.0 — + API-Härtung (optionale Bearer-Auth, Body-Limit 25 MB, opt-in Access-Log), PDF-Retention über alle Ingest-Pfade, tolerantes Laden/Quarantäne, `verify --deep`; TSA-Signaturprüfung (CMS gegen im Token enthaltenes Zertifikat, HTTPS-Default); 56 Testfunktionen Python + 7 xUnit-Fakten .NET.
 Nächste Schritte: `ROADMAP.md`.

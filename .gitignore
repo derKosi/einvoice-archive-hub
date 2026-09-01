@@ -12,3 +12,5 @@ dist/
 ref-*
 validator-config.zip
 .openclaw/
+dotnet/**/bin/
+dotnet/**/obj/

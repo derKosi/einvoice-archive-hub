@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "einvoice-archive-hub API",
-    "version": "0.3.1",
+    "version": "0.4.0",
     "description": "XML-natives E-Rechnungsarchiv: Ingest (XML/ZUGFeRD-PDF), Validierung nach KoSIT-Pipeline (XRechnung 3.0.2 / EN16931), Strukturdaten-Abfrage, Hash-Chain-Prüfung.",
     "license": {
       "name": "MIT"
@@ -12,6 +12,11 @@
     {
       "url": "http://127.0.0.1:8731",
       "description": "Lokale Web-UI (eah serve)"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
     }
   ],
   "paths": {
@@ -247,6 +252,30 @@
           }
         }
       }
+    },
+    "/healthz": {
+      "get": {
+        "summary": "Liveness-Probe (auth-frei)",
+        "description": "Healthcheck für Container-Orchestrierung (Docker HEALTHCHECK). Einzige bewusste Auth-Ausnahme; antwortet ohne Metadaten und ohne Archivinfos.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -387,6 +416,13 @@
             "type": "object"
           }
         }
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Optional: nur aktiv wenn EAH_TOKEN/--token gesetzt"
       }
     }
   }

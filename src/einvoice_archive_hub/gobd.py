@@ -7,10 +7,21 @@ Eigenschaften:
   Eintrags-Hash (Tamper-Evidenz, Verfahrensdokumentations-freundlich).
 - XML-native: Original-XML wird vollständig erhalten und zusätzlich
   ein strukturierter Business-Index (Strukturdaten) abgelegt.
+- PDF-Persistenz: Optionale PDF-Repräsentation (z. B. ZUGFeRD-PDF)
+  wird als eigener SHA-256-Blob abgelegt und im Entry referenziert
+  (gleiche Metadaten-Konvention wie der PDF-Ingest in cli.py).
+- Robustheit: Korrupte/abgeschnittene Index-Zeilen werden toleranter
+  geladen, in Quarantäne (index.quarantine.jsonl) verschoben und von
+  verify_chain() präzise gemeldet. store() läuft unter exklusiver
+  Dateisperre (flock, index.lock) gegen parallele Schreiber.
+- Deep-Verifikation: verify_chain(deep=True) hasht zusätzlich alle
+  Content-Blobs nach (XML-Blob + referenzierte PDF-Blobs).
 
-Bewusste Grenzen (v0.1): Keine kryptografischen Zeitstempel (RFC 3161),
-keine TR-ESOR-Einbettung — beides ist als Erweiterung vorgesehen
-(siehe ROADMAP.md). Die Hash-Chain beweist Integrität ab Aufnahmezeit.
+Bewusste Grenzen: Keine qualifizierten Zeitstempel (eIDAS) und keine
+TR-ESOR-Einbettung (siehe ROADMAP.md). RFC-3161-Zeitstempel werden mit
+ihrer CMS-Signatur gegen das im Token enthaltene TSA-Zertifikat geprüft
+(timestamping.py) — die vollständige Zertifikatskette/OCSP/CRL bleibt
+Roadmap. Die Hash-Chain beweist Integrität ab Aufnahmezeit.
 """
 from __future__ import annotations
 
@@ -19,16 +30,40 @@ import json
 import os
 import shutil
 import tempfile
-from dataclasses import dataclass, field, asdict
+import time
+from contextlib import contextmanager
+from dataclasses import MISSING, asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    import fcntl  # POSIX
+except ImportError:  # Nicht-POSIX (z. B. Windows): keine exklusive Sperre verfügbar
+    fcntl = None  # type: ignore[assignment]
+
 GENESIS = "0" * 64
-DEFAULT_TSA_URL_FALLBACK = "http://freetsa.org/tsr"
+DEFAULT_TSA_URL_FALLBACK = "https://freetsa.org/tsr"
+SCHEMA_VERSION = "1"
+LOCK_NAME = "index.lock"
+QUARANTINE_NAME = "index.quarantine.jsonl"
+# 30 s statt 10 s: store() hält die Sperre über den optionalen
+# RFC-3161-TSA-Netzwerkaufruf (timeout ≈ 20 s, siehe timestamping.py);
+# Begründung siehe _archive_lock-Docstring.
+LOCK_TIMEOUT_S = 30.0
+LOCK_POLL_S = 0.05
 
 
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _sha256_file(path: Path) -> str:
+    """SHA-256 einer Datei, streaming (große Blobs ohne RAM-Druck)."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 @dataclass
@@ -44,8 +79,19 @@ class ArchiveEntry:
     business: dict = field(default_factory=dict)
     prev_hash: str = GENESIS
     entry_hash: str = ""
+    schema_version: str = SCHEMA_VERSION
 
     def compute_hash(self) -> str:
+        """SHA-256 über die Hash-Basis des Eintrags (Schema v1).
+
+        Hash-Basis-Entscheidung (schema_version): Das Feld schema_version
+        ist bewusst NICHT Teil der v1-Hash-Basis. Die Basis ist damit
+        byte-identisch zur historischen (vor Einführung des Feldes), und
+        Bestandsarchive ohne schema_version verifizieren unverändert.
+        Eine künftige Schema-Version 2 darf die Basis NICHT still ändern,
+        sondern muss sie versionieren (z. B. "hash_version" in den Payload
+        aufnehmen oder einen neuen Feldnamen einführen).
+        """
         payload = json.dumps(
             {
                 "doc_id": self.doc_id,
@@ -63,6 +109,17 @@ class ArchiveEntry:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+# Bekannte bzw. Pflicht-Felder (für tolerantes Laden: unbekannte
+# zukünftige JSON-Felder werden ignoriert, fehlende Pflichtfelder
+# führen in die Quarantäne statt zum Crash).
+_ENTRY_FIELD_NAMES = frozenset(f.name for f in fields(ArchiveEntry))
+_ENTRY_REQUIRED_FIELDS = frozenset(
+    f.name
+    for f in fields(ArchiveEntry)
+    if f.default is MISSING and f.default_factory is MISSING
+)
+
+
 class ArchiveStore:
     """Dateisystem-basierter, append-only Archivspeicher."""
 
@@ -73,37 +130,248 @@ class ArchiveStore:
         self.blobs = self.root / "blobs"
         self.index_path = self.root / self.INDEX_NAME
         self.views = self.root / "views"
+        self.lock_path = self.root / LOCK_NAME
+        self.quarantine_path = self.root / QUARANTINE_NAME
         for d in (self.blobs, self.views):
             d.mkdir(parents=True, exist_ok=True)
 
     # ---------- Basis ----------
 
-    def _load_entries(self) -> list[ArchiveEntry]:
+    @contextmanager
+    def _archive_lock(self, timeout: float = LOCK_TIMEOUT_S):
+        """Exklusive Dateisperre (flock) um die Mutationssequenz von store().
+
+        Design: nicht-blockierendes flock in Poll-Loop mit Timeout statt
+        blockierendem flock. Begründung: blockierendes flock kennt kein
+        Timeout — ein hängender Schreiber (gestoppter Prozess, NFS) würde
+        CLI/Web-UI dauerhaft anhalten. Bei Append-Zeiten im Millisekunden-
+        bereich ist das 50-ms-Polling praktisch konfliktfrei und die
+        CPU-Last vernachlässigbar. flock wirkt pro offenem Dateideskriptor
+        und damit zuverlässig zwischen Prozessen und Threads.
+
+        Timeout 30 s (früher 10 s): Unter der Sperre laufen neben dem
+        Index-Append auch das optionale HTML-View-Rendering und der
+        opt-in RFC-3161-TSA-Netzwerkaufruf (request_timestamp mit
+        timeout ≈ 20 s, siehe timestamping.py). Ein paralleler Schreiber
+        muss diesen Worst Case abwarten können; mit 10 s scheiterte er
+        mit TimeoutError, obwohl nur legitim gewartet wurde (keine
+        Korruption, aber vermeidbare Fehlschläge). Bewusste Alternative:
+        Den TSA-Aufruf NICHT vor die Sperre verlagern — der
+        Idempotenz-Check gegen Duplikate läuft unter Sperre, ein
+        vorgelagerter TSA-Aufruf würde für Duplikate unnötig
+        TSA-Token einkaufen und die Mutationssequenz (prev_hash-Ermittlung
+        + Append müssen atomar bleiben) umstrukturieren; dieses
+        Umbau-Risiko ist größer als der Nutzen eines kürzeren
+        Warte-Fensters.
+
+        Auf Nicht-POSIX-Systemen (kein fcntl, z. B. Windows) bewusst harter
+        RuntimeError statt stiller Degradation: GoBD-Integrität geht vor
+        Verfügbarkeit.
+        """
+        if fcntl is None:
+            raise RuntimeError(
+                "Exklusive Archiv-Sperre benötigt POSIX (fcntl.flock); "
+                "auf diesem System nicht verfügbar — store() verweigert "
+                "den Schreibzugriff."
+            )
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as err:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Archiv-Sperre {self.lock_path} nicht innerhalb "
+                            f"von {timeout:.1f}s erhalten"
+                        ) from err
+                    time.sleep(LOCK_POLL_S)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _quarantine_record(lineno: int, line: str, reason: str) -> dict:
+        return {
+            "line": lineno,
+            "reason": reason,
+            "raw": line[:500],
+            "raw_sha256": hashlib.sha256(line.encode("utf-8")).hexdigest(),
+        }
+
+    def _write_quarantine(self, records: list[dict]) -> None:
+        """Hängt neue Quarantäne-Records append-only an (Dedup per raw_sha256).
+
+        Best effort: Auf read-only-Medien wird die Datei übersprungen,
+        statt Lesezugriffe (list/query/verify) scheitern zu lassen.
+        """
+        if not records:
+            return
+        try:
+            seen = set()
+            if self.quarantine_path.exists():
+                with self.quarantine_path.open("r", encoding="utf-8") as fh:
+                    for raw in fh:
+                        try:
+                            seen.add(json.loads(raw).get("raw_sha256"))
+                        except ValueError:
+                            continue
+            with self.quarantine_path.open("a", encoding="utf-8") as fh:
+                for rec in records:
+                    if rec["raw_sha256"] in seen:
+                        continue
+                    seen.add(rec["raw_sha256"])
+                    out = dict(rec)
+                    out["recorded_at"] = _utcnow_iso()
+                    fh.write(json.dumps(out, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _read_index(self) -> tuple[list[ArchiveEntry], list[dict]]:
+        """Tolerantes Laden: (gültige Einträge, Quarantäne-Records).
+
+        - Korrupte/abgeschnittene Zeilen und Einträge ohne Pflichtfelder
+          werden übersprungen, gesammelt und in die Quarantäne-Datei
+          geschrieben (statt zu crashen).
+        - Reine Leerzeilen sind kein Fehler und werden still übersprungen
+          (Doppel-Newlines/Zeilenumbrüche sind kein Korruptionsfall).
+        - Unbekannte zukünftige JSON-Felder werden ignoriert.
+        """
         if not self.index_path.exists():
-            return []
+            return [], []
         entries: list[ArchiveEntry] = []
+        quarantine: list[dict] = []
         with self.index_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
+            for lineno, raw in enumerate(fh, start=1):
+                line = raw.strip()
                 if not line:
                     continue
-                d = json.loads(line)
-                entries.append(ArchiveEntry(**d))
+                try:
+                    d = json.loads(line)
+                except ValueError as exc:  # json.JSONDecodeError erbt von ValueError
+                    quarantine.append(
+                        self._quarantine_record(lineno, line, f"ungültiges JSON: {exc}")
+                    )
+                    continue
+                if not isinstance(d, dict):
+                    quarantine.append(
+                        self._quarantine_record(lineno, line, "JSON ist kein Objekt")
+                    )
+                    continue
+                filtered = {k: v for k, v in d.items() if k in _ENTRY_FIELD_NAMES}
+                missing = sorted(_ENTRY_REQUIRED_FIELDS - filtered.keys())
+                if missing:
+                    quarantine.append(
+                        self._quarantine_record(
+                            lineno, line, "fehlende Pflichtfelder: " + ", ".join(missing)
+                        )
+                    )
+                    continue
+                if not isinstance(filtered.get("business", {}), dict):
+                    quarantine.append(
+                        self._quarantine_record(lineno, line, "business ist kein Objekt")
+                    )
+                    continue
+                try:
+                    entries.append(ArchiveEntry(**filtered))
+                except TypeError as exc:
+                    quarantine.append(
+                        self._quarantine_record(lineno, line, f"Eintrag unlesbar: {exc}")
+                    )
+        self._write_quarantine(quarantine)
+        return entries, quarantine
+
+    def _load_entries(self) -> list[ArchiveEntry]:
+        entries, _quarantine = self._read_index()
         return entries
 
     def _append_entry(self, entry: ArchiveEntry) -> None:
         with self.index_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(asdict(entry), ensure_ascii=False) + "\n")
 
-    def verify_chain(self) -> tuple[bool, str | None]:
-        """Prüft die komplette Hash-Chain. Rückgabe: (ok, erster Fehler)."""
+    def _verify_blobs(self, entry: ArchiveEntry) -> list[str]:
+        """Deep-Check eines Eintrags: XML-Blob + referenzierte PDF-Blobs."""
+        errors: list[str] = []
+        xml_path = self.blobs / f"{entry.sha256}.xml"
+        if not xml_path.exists():
+            errors.append(
+                f"Blob fehlt: {entry.doc_id} "
+                f"(erwartet sha256={entry.sha256} als {xml_path.name})"
+            )
+        else:
+            actual = _sha256_file(xml_path)
+            if actual != entry.sha256:
+                errors.append(
+                    f"Blob verändert: {entry.doc_id} "
+                    f"(erwartet sha256={entry.sha256}, gefunden {actual})"
+                )
+        biz = entry.business or {}
+        pdf_ref = biz.get("pdf_blob")
+        if pdf_ref:
+            pdf_ref = str(pdf_ref)
+            pdf_path = self.root / pdf_ref
+            expected = biz.get("pdf_sha256") or Path(pdf_ref).stem
+            if not pdf_path.exists():
+                errors.append(
+                    f"PDF-Blob fehlt: {entry.doc_id} "
+                    f"({pdf_ref}, erwartet sha256={expected})"
+                )
+            else:
+                actual = _sha256_file(pdf_path)
+                if actual != expected:
+                    errors.append(
+                        f"PDF-Blob verändert: {entry.doc_id} "
+                        f"({pdf_ref}, erwartet sha256={expected}, gefunden {actual})"
+                    )
+        return errors
+
+    def verify_chain(self, deep: bool = False) -> tuple[bool, str | None]:
+        """Prüft die komplette Hash-Chain. Rückgabe: (ok, Fehlermeldung).
+
+        deep=False (Default): nur die Index-Chain (Eintrags-Hashes,
+        Verkettung, schema_version) sowie beschädigte Index-Zeilen, die
+        in Quarantäne mussten — Blob-Inhalte werden nicht geprüft.
+        deep=True: zusätzlich werden alle Content-Blobs neu gehasht und
+        gegen entry.sha256 (XML) bzw. die referenzierten PDF-Blob-Hashes
+        (business["pdf_blob"] / business["pdf_sha256"]) verglichen;
+        fehlende/veränderte Blobs werden mit doc_id + erwartetem SHA-256
+        gemeldet.
+
+        Die Fehlermeldung enthält alle gefundenen Brüche ("; "-getrennt);
+        die Aufrufer-Signatur (ok, err) bleibt kompatibel.
+        """
+        errors: list[str] = []
+        entries, quarantined = self._read_index()
+        if quarantined:
+            details = "; ".join(
+                f"Zeile {q['line']}: {q['reason']}" for q in quarantined
+            )
+            errors.append(
+                f"{len(quarantined)} beschädigte Index-Zeile(n) in Quarantäne: {details}"
+            )
         prev = GENESIS
-        for entry in self._load_entries():
+        for entry in entries:
+            if entry.schema_version != SCHEMA_VERSION:
+                errors.append(
+                    f"Unbekannte schema_version {entry.schema_version!r} bei {entry.doc_id}"
+                )
             if entry.prev_hash != prev:
-                return False, f"Chain-Bruch bei {entry.doc_id}: prev_hash passt nicht"
+                errors.append(
+                    f"Chain-Bruch bei {entry.doc_id}: prev_hash passt nicht "
+                    f"(erwartet {prev[:12]}…, gefunden {entry.prev_hash[:12]}…)"
+                )
             if entry.compute_hash() != entry.entry_hash:
-                return False, f"Eintrag manipuliert: {entry.doc_id}"
+                errors.append(f"Eintrag manipuliert: {entry.doc_id}")
             prev = entry.entry_hash
+            if deep:
+                errors.extend(self._verify_blobs(entry))
+        if errors:
+            return False, "; ".join(errors)
         return True, None
 
     # ---------- Aufnahme ----------
@@ -118,77 +386,112 @@ class ArchiveStore:
         engine=None,
         timestamp: bool = False,
         tsa_url: str | None = None,
+        pdf_bytes: bytes | None = None,
+        pdf_filename: str | None = None,
     ) -> ArchiveEntry:
-        doc_sha = hashlib.sha256(xml_bytes).hexdigest()
-        doc_id = doc_sha[:16]
+        """Archiviert ein Dokument (append-only) und gibt den Entry zurück.
 
-        # Idempotenz: identisches Dokument wird nicht doppelt abgelegt.
-        for existing in self._load_entries():
-            if existing.sha256 == doc_sha:
-                return existing
+        pdf_bytes: optionale PDF-Repräsentation (z. B. ZUGFeRD-PDF). Wird
+        als SHA-256-Blob unter blobs/<sha>.pdf abgelegt und in den
+        Entry-Metadaten referenziert — gleiche Konvention wie der
+        PDF-Ingest in cli.py: business["pdf_sha256"], business["pdf_blob"]
+        ("blobs/<sha>.pdf") und business["pdf_filename"] (Fallback:
+        <Stem von filename>.pdf).
 
-        blob_path = self.blobs / f"{doc_sha}.xml"
-        if not blob_path.exists():
-            # atomar schreiben ( überschreibt nur den frischen Temp-File )
-            fd, tmp = tempfile.mkstemp(dir=self.blobs)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(xml_bytes)
-            os.replace(tmp, blob_path)
+        Die gesamte Mutationssequenz (Idempotenz-Check, Blob-Ablage,
+        prev_hash-Ermittlung, Index-Append) läuft unter exklusiver
+        Dateisperre — parallele store()-Aufrufe können die Chain nicht
+        auseinanderlaufen lassen (siehe _archive_lock).
+        """
+        with self._archive_lock():
+            doc_sha = hashlib.sha256(xml_bytes).hexdigest()
+            doc_id = doc_sha[:16]
 
-        entries = self._load_entries()
-        prev_hash = entries[-1].entry_hash if entries else GENESIS
+            # Idempotenz: identisches Dokument wird nicht doppelt abgelegt.
+            for existing in self._load_entries():
+                if existing.sha256 == doc_sha:
+                    return existing
 
-        entry = ArchiveEntry(
-            doc_id=doc_id,
-            sha256=doc_sha,
-            received_at=_utcnow_iso(),
-            scenario=validation_result.scenario,
-            spec_id=validation_result.spec_id,
-            valid=validation_result.valid,
-            finding_count=len(validation_result.findings),
-            filename=filename,
-            business=dict(business or {}),
-            prev_hash=prev_hash,
-        )
-
-        # HTML-View erzeugen (offizieller KoSIT-Viewer), wenn möglich
-        if render_view and engine is not None:
-            try:
-                html = engine.render_html(xml_bytes)
-                view_path = self.views / f"{doc_id}.html"
-                fd, tmp = tempfile.mkstemp(dir=self.views)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(html)
-                os.replace(tmp, view_path)
-                entry.business["view"] = f"views/{doc_id}.html"
-            except Exception:  # noqa: BLE001  — View ist nice-to-have
-                pass
-
-        # RFC-3161-Zeitstempel (opt-in), je Dokument
-        if timestamp:
-            from .timestamping import request_timestamp
-
-            tsa_url = tsa_url or DEFAULT_TSA_URL_FALLBACK
-            ts = request_timestamp(xml_bytes, tsa_url=tsa_url)
-            entry.business["ts_time"] = ts.gen_time.isoformat() if ts.gen_time else None
-            entry.business["ts_serial"] = ts.serial
-            entry.business["ts_tsa"] = ts.tsa
-            entry.business["ts_imprint_ok"] = ts.imprint_matches
-            entry.business["ts_status"] = ts.status
-            if ts.token_bytes:
-                ts_dir = self.root / "timestamps"
-                ts_dir.mkdir(parents=True, exist_ok=True)
-                fd, tmp = tempfile.mkstemp(dir=ts_dir)
+            blob_path = self.blobs / f"{doc_sha}.xml"
+            if not blob_path.exists():
+                # atomar schreiben ( überschreibt nur den frischen Temp-File )
+                fd, tmp = tempfile.mkstemp(dir=self.blobs)
                 with os.fdopen(fd, "wb") as fh:
-                    fh.write(ts.token_bytes)
-                os.replace(tmp, ts_dir / f"{doc_id}.tsr")
-                entry.business["ts_token"] = f"timestamps/{doc_id}.tsr"
-            if not ts.ok:
-                entry.business["ts_error"] = ts.error
+                    fh.write(xml_bytes)
+                os.replace(tmp, blob_path)
 
-        entry.entry_hash = entry.compute_hash()
-        self._append_entry(entry)
-        return entry
+            biz = dict(business or {})
+            if pdf_bytes is not None:
+                pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+                pdf_blob = self.blobs / f"{pdf_sha}.pdf"
+                if not pdf_blob.exists():
+                    # atomar schreiben, wie oben
+                    fd, tmp = tempfile.mkstemp(dir=self.blobs)
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(pdf_bytes)
+                    os.replace(tmp, pdf_blob)
+                biz["pdf_sha256"] = pdf_sha
+                biz["pdf_blob"] = f"blobs/{pdf_sha}.pdf"
+                biz["pdf_filename"] = pdf_filename or (Path(filename).stem + ".pdf")
+
+            entries = self._load_entries()
+            prev_hash = entries[-1].entry_hash if entries else GENESIS
+
+            entry = ArchiveEntry(
+                doc_id=doc_id,
+                sha256=doc_sha,
+                received_at=_utcnow_iso(),
+                scenario=validation_result.scenario,
+                spec_id=validation_result.spec_id,
+                valid=validation_result.valid,
+                finding_count=len(validation_result.findings),
+                filename=filename,
+                business=biz,
+                prev_hash=prev_hash,
+            )
+
+            # HTML-View erzeugen (offizieller KoSIT-Viewer), wenn möglich
+            if render_view and engine is not None:
+                try:
+                    html = engine.render_html(xml_bytes)
+                    view_path = self.views / f"{doc_id}.html"
+                    fd, tmp = tempfile.mkstemp(dir=self.views)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(html)
+                    os.replace(tmp, view_path)
+                    entry.business["view"] = f"views/{doc_id}.html"
+                except Exception:  # noqa: BLE001  — View ist nice-to-have
+                    pass
+
+            # RFC-3161-Zeitstempel (opt-in), je Dokument
+            if timestamp:
+                from .timestamping import request_timestamp
+
+                tsa_url = tsa_url or DEFAULT_TSA_URL_FALLBACK
+                ts = request_timestamp(xml_bytes, tsa_url=tsa_url)
+                entry.business["ts_time"] = ts.gen_time.isoformat() if ts.gen_time else None
+                entry.business["ts_serial"] = ts.serial
+                entry.business["ts_tsa"] = ts.tsa
+                entry.business["ts_imprint_ok"] = ts.imprint_matches
+                entry.business["ts_status"] = ts.status
+                # CMS-Signaturprüfung (gegen das im Token enthaltene
+                # TSA-Zertifikat; siehe timestamping.verify_token).
+                entry.business["ts_signature_ok"] = ts.signature_ok
+                entry.business["ts_cert_subject"] = ts.cert_subject
+                if ts.token_bytes:
+                    ts_dir = self.root / "timestamps"
+                    ts_dir.mkdir(parents=True, exist_ok=True)
+                    fd, tmp = tempfile.mkstemp(dir=ts_dir)
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(ts.token_bytes)
+                    os.replace(tmp, ts_dir / f"{doc_id}.tsr")
+                    entry.business["ts_token"] = f"timestamps/{doc_id}.tsr"
+                if not ts.ok:
+                    entry.business["ts_error"] = ts.error
+
+            entry.entry_hash = entry.compute_hash()
+            self._append_entry(entry)
+            return entry
 
     # ---------- Abfragen ----------
 

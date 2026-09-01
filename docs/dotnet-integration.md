@@ -38,6 +38,11 @@ Warum so und nicht Engine-in-DLL?
 dotnet add package EInvoiceArchiveHub
 ```
 
+Der Client Multi-Targets **net8.0 + net9.0 + net10.0** — NuGet wählt beim
+Installieren automatisch das passende Ziel-Framework. Support-Zeitpunkte lt.
+Microsoft: net8.0 und net9.0 enden am 10.11.2026, net10.0 (LTS) wird bis
+November 2028 unterstützt.
+
 (Vor erstem öffentlichen Release: `dotnet add package` aus lokalem Pfad oder
 private NuGet-Feed — siehe unten.)
 
@@ -92,6 +97,7 @@ DLL, testet sie und hängt das `.nupkg` als Artifact an. Bezugsoptionen:
 
 ## Testabdeckung des Clients
 
-`dotnet test` verifiziert offline (Stub-Handler): Content-Type-Routing XML/PDF,
+`dotnet test` verifiziert offline (Stub-Handler) für alle Ziel-Frameworks
+(net8.0 + net9.0 + net10.0, ebenfalls so in CI): Content-Type-Routing XML/PDF,
 Report-Parsing inkl. Findings, `ArchiveApiException` bei 4xx, Filter-Query-Bau,
 URL-Helfer, invalide Basis-URL.

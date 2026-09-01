@@ -47,7 +47,7 @@ def extract_from_pdf(pdf_bytes: bytes) -> ZugferdExtraction:
 
     # PDF-Metadaten (für GoBD-Leseträger-Referenz)
     try:
-        meta = reader.metadata or {}
+        meta: dict = dict(reader.metadata or {})
         out.pdf_metadata = {k.strip("/"): str(v) for k, v in meta.items() if k and v}
     except Exception:  # noqa: BLE001
         pass

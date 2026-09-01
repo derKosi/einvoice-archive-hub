@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
+from . import __version__
 from .engine import ValidationEngine
 from .gobd import ArchiveStore
 from .indexer import extract_business
@@ -50,12 +52,22 @@ def _add_archive(p):
     put.add_argument("--timestamp", action="store_true", help="RFC-3161-Zeitstempel je Dokument anfordern (TSA)")
 
     ls = sub.add_parser("list", help="Archiv-Einträge anzeigen")
-    ls.add_argument("--buyer"); ls.add_argument("--supplier")
+    ls.add_argument("--buyer")
+    ls.add_argument("--supplier")
     ls.add_argument("--invalid", action="store_true")
-    ls.add_argument("--from", dest="date_from"); ls.add_argument("--to", dest="date_to")
-    ls.add_argument("--min-total", type=float); ls.add_argument("--currency")
+    ls.add_argument("--from", dest="date_from")
+    ls.add_argument("--to", dest="date_to")
+    ls.add_argument("--min-total", type=float)
+    ls.add_argument("--currency")
 
-    sub.add_parser("verify", help="Hash-Chain prüfen")
+    verify = sub.add_parser("verify", help="Hash-Chain prüfen")
+    verify.add_argument(
+        "--deep",
+        action="store_true",
+        help="Zusätzlich alle Content-Blobs neu hashen (XML-Blobs und "
+             "referenzierte PDF-Blobs); fehlende/veränderte Blobs werden "
+             "mit doc_id und erwartetem SHA-256 gemeldet",
+    )
     sub.add_parser("audit", help="Prüfungs-Bundle exportieren (chain-report + blobs)")
 
     vd = sub.add_parser("vdoku", help="Verfahrensdokumentation (GoBD) automatisch generieren")
@@ -67,7 +79,9 @@ def _add_archive(p):
     q = sub.add_parser("query", help="Strukturdaten-Abfrage (Aggregation)")
     q.add_argument("field", help="Feld, z. B. tax_amount, total_amount, net_amount")
     q.add_argument("--by", default="supplier_name", help="Gruppierungsfeld")
-    q.add_argument("--supplier"); q.add_argument("--from", dest="date_from"); q.add_argument("--to", dest="date_to")
+    q.add_argument("--supplier")
+    q.add_argument("--from", dest="date_from")
+    q.add_argument("--to", dest="date_to")
     q.add_argument("--currency")
 
 
@@ -80,40 +94,36 @@ def _cmd_archive(args) -> int:
         count = 0
         for f in args.files:
             data = Path(f).read_bytes()
-            # ZUGFeRD-PDF? -> XML extrahieren und beide Artefakte behandeln
-            pdf_meta = None
+            # ZUGFeRD-PDF? -> XML extrahieren; PDF-Bytes werden von store()
+            # als eigener SHA-256-Blob persistiert (gleicher Codepfad wie XML).
+            pdf_bytes = None
+            pdf_filename = None
             if f.lower().endswith(".pdf"):
                 from .zugferd import extract_from_pdf
 
                 zx = extract_from_pdf(data)
-                if not zx.has_xml:
+                if not zx.has_xml or zx.xml_bytes is None:
                     print(f"ÜBERSPRUNGEN {f}: {zx.errors[0] if zx.errors else 'keine XML im PDF'}")
                     continue
-                pdf_meta = {"pdf_sha256": zx.pdf_sha256, "pdf_filename": Path(f).name}
+                pdf_bytes = data
+                pdf_filename = Path(f).name
                 data = zx.xml_bytes
 
             res = engine.validate_bytes(data, source=f)
             biz = extract_business(data)
-            if pdf_meta:
-                biz.update(pdf_meta)
-                pdf_path = Path(f)
-                pdf_blob = store.blobs / f"{pdf_meta['pdf_sha256']}.pdf"
-                if not pdf_blob.exists():
-                    import shutil
-
-                    shutil.copy2(pdf_path, pdf_blob)
-                biz["pdf_blob"] = f"blobs/{pdf_meta['pdf_sha256']}.pdf"
             try:
                 renderer = renderer or HtmlRenderer()
                 entry = store.store(
                     data, res, business=biz, filename=Path(f).name,
                     render_view=True, engine=renderer,
                     timestamp=args.timestamp,
+                    pdf_bytes=pdf_bytes, pdf_filename=pdf_filename,
                 )
             except FileNotFoundError:
                 entry = store.store(
                     data, res, business=biz, filename=Path(f).name,
                     render_view=False, engine=None, timestamp=args.timestamp,
+                    pdf_bytes=pdf_bytes, pdf_filename=pdf_filename,
                 )
             view = entry.business.get("view", "-") if entry.business else "-"
             ts = entry.business.get("ts_time", "-") if entry.business else "-"
@@ -145,7 +155,7 @@ def _cmd_archive(args) -> int:
         return 0
 
     if args.op == "verify":
-        ok, err = store.verify_chain()
+        ok, err = store.verify_chain(deep=args.deep)
         print("Chain OK" if ok else f"CHAIN FEHLER: {err}")
         return 0 if ok else 1
 
@@ -192,7 +202,7 @@ def _cmd_archive(args) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="eah", description="E-Rechnungs-Archiv-Hub (XRechnung/EN16931)")
-    ap.add_argument("--version", action="version", version="%(prog)s 0.3.0")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     v = sub.add_parser("validate", help="Nur validieren")
@@ -207,6 +217,17 @@ def main(argv=None) -> int:
     web.add_argument("--root", required=True)
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", type=int, default=8731)
+    web.add_argument(
+        "--token", default=None,
+        help="Bearer-Token: aktiviert die Auth-Pflicht auf allen Endpunkten "
+             "(401 ohne/falsches Token). Alternative: Umgebungsvariable "
+             "EAH_TOKEN — das Flag hat Vorrang.",
+    )
+    web.add_argument(
+        "--access-log", action="store_true",
+        help="Zugriffsprotokoll access-log.jsonl im Archiv-Root schreiben "
+             "(JSONL, append-only). Alternative: EAH_ACCESS_LOG=1.",
+    )
     web.set_defaults(func=_cmd_serve)
 
     args = ap.parse_args(argv)
@@ -216,8 +237,17 @@ def main(argv=None) -> int:
 def _cmd_serve(args) -> int:
     from .webui import run_server
 
-    run_server(args.root, args.host, args.port)
+    # Flag hat Vorrang vor Umgebungsvariable; ohne beide verhält sich der
+    # Server exakt wie bisher (keine Auth-Pflicht, kein Access-Log).
+    token = args.token or os.environ.get("EAH_TOKEN") or None
+    access_log = bool(args.access_log) or _env_flag("EAH_ACCESS_LOG")
+
+    run_server(args.root, args.host, args.port, token=token, access_log=access_log)
     return 0
+
+
+def _env_flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes")
 
 
 if __name__ == "__main__":
