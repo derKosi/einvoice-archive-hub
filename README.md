@@ -43,6 +43,8 @@ python3 scripts/vendor_resources.py
 ./.venv/bin/eah validate data/kosuit-testsuite/01.01a-INVOICE_ubl.xml
 
 # Archivieren (validiert, extrahiert Strukturdaten, rendert Viewer-HTML)
+# Exit-Code als CI-Gate: 0 = alle Belege valide, 1 = mindestens ein Beleg invalid
+# (invalide Belege werden dennoch append-only archiviert)
 ./.venv/bin/eah archive --root ./archives/demo put data/kosuit-testsuite/*.xml
 
 # ZUGFeRD-PDF ingstieren + RFC-3161-Zeitstempel je Dokument

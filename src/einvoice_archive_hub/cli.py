@@ -47,7 +47,12 @@ def _add_archive(p):
     p.add_argument("--root", required=True, help="Archiv-Verzeichnis")
     sub = p.add_subparsers(dest="op", required=True)
 
-    put = sub.add_parser("put", help="Rechnung(en) archivieren (XML oder ZUGFeRD-PDF)")
+    put = sub.add_parser(
+        "put",
+        help="Rechnung(en) archivieren (XML oder ZUGFeRD-PDF); "
+             "Exit 0 nur wenn alle Belege valide, sonst Exit 1 "
+             "(invalide Belege werden dennoch archiviert und ausgewiesen)",
+    )
     put.add_argument("files", nargs="+")
     put.add_argument("--timestamp", action="store_true", help="RFC-3161-Zeitstempel je Dokument anfordern (TSA)")
 
@@ -92,6 +97,7 @@ def _cmd_archive(args) -> int:
 
     if args.op == "put":
         count = 0
+        invalid = 0
         for f in args.files:
             data = Path(f).read_bytes()
             # ZUGFeRD-PDF? -> XML extrahieren; PDF-Bytes werden von store()
@@ -129,8 +135,13 @@ def _cmd_archive(args) -> int:
             ts = entry.business.get("ts_time", "-") if entry.business else "-"
             print(f"archiviert {entry.doc_id} ({entry.sha256[:12]}…) valid={entry.valid} view={view} ts={ts}")
             count += 1
-        print(f"{count} Dokument(e) verarbeitet.")
-        return 0
+            if not entry.valid:
+                invalid += 1
+        print(f"{count} Dokument(e) verarbeitet: {count - invalid} valid, {invalid} invalid.")
+        # CI-Gate-Semantik: Exit 0 nur, wenn jeder Beleg valide archiviert
+        # wurde; invalide Belege bleiben trotzdem im Archiv (append-only).
+        # Übersprungene Dateien (PDF ohne XML) zählen nicht als invalid.
+        return 1 if invalid else 0
 
     if args.op == "list":
         entries = store.query(
