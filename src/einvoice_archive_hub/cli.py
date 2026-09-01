@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -44,7 +45,11 @@ def _cmd_validate(args) -> int:
 
 
 def _add_archive(p):
-    p.add_argument("--root", required=True, help="Archiv-Verzeichnis")
+    p.add_argument(
+        "--root", default=None, help="Archiv-Verzeichnis. Alternative: "
+        "Umgebungsvariable EAH_ROOT — das Flag hat Vorrang.",
+    )
+    _add_tenant_arg(p)
     sub = p.add_subparsers(dest="op", required=True)
 
     put = sub.add_parser(
@@ -116,6 +121,63 @@ def _add_archive(p):
     q.add_argument("--currency")
 
 
+def _add_tenant_arg(p):
+    """--tenant: Mandanten-Root <root>/tenants/<name> unter einem Basispfad.
+
+    Jeder Mandant erhält ein vollständig isoliertes Archiv (eigene Blobs,
+    eigener Index, eigene Hash-Chain) — kein gemeinsamer Index, damit die
+    append-only-Garantien je Mandant unangetastet bleiben.
+    """
+    p.add_argument(
+        "--tenant", default=None, metavar="NAME",
+        help="Mandant: löst das Archiv unter <root>/tenants/<NAME> auf "
+             "(isolierte Blobs/Index/Chain je Mandant). NAME darf nur "
+             "Buchstaben, Ziffern, '.', '_' und '-' enthalten. "
+             "Alternative: EAH_TENANT — das Flag hat Vorrang.",
+    )
+
+
+_TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _resolve_root(args) -> tuple[Path, int]:
+    """Löst --root/EAH_ROOT und --tenant/EAH_TENANT zum effektiven Archiv-Root auf.
+
+    Rückgabe: (root, Exit-Code). Exit-Code 0 = ok, sonst Fehler (Meldung ist
+    bereits ausgegeben). Flag hat Vorrang vor Umgebungsvariable (gleicher
+    Stil wie --token/EAH_TOKEN).
+
+    Ohne Mandant verhält sich das Archiv exakt wie bisher; ein fehlendes
+    Root-Verzeichnis wird (wie bisher) erst beim Schreiben angelegt. Mit
+    Mandant wird bei Lese-Operationen ein fehlender Mandanten-Root als
+    klarer Fehler gemeldet statt still ein leeres Archiv zu erzeugen —
+    Tippfehler bei --tenant sollen nicht wie ein leeres Archiv aussehen.
+    """
+    root = args.root or os.environ.get("EAH_ROOT")
+    if not root:
+        print("FEHLER: kein Archiv-Root angegeben (--root oder EAH_ROOT).")
+        return Path(), 2
+    root_path = Path(root)
+    tenant = args.tenant or os.environ.get("EAH_TENANT") or None
+    if not tenant:
+        return root_path, 0
+    if not _TENANT_RE.match(tenant):
+        print(
+            f"FEHLER: ungültiger Mandanten-Name {tenant!r} — erlaubt sind "
+            "Buchstaben, Ziffern, '.', '_' und '-' (kein Pfad-Trenner)."
+        )
+        return root_path, 2
+    tenant_root = root_path / "tenants" / tenant
+    op = getattr(args, "op", None)
+    if op not in ("put", None) and not tenant_root.is_dir():
+        print(
+            f"FEHLER: Mandanten-Archiv existiert nicht: {tenant_root} — "
+            "erst mit 'eah archive put --tenant …' anlegen oder --tenant prüfen."
+        )
+        return tenant_root, 1
+    return tenant_root, 0
+
+
 def _tsa_trust_roots_from(args) -> list[str] | None:
     """Trust-Anker für die TSA-Kettenprüfung: Flag hat Vorrang vor EAH_TSA_TRUST_ROOTS."""
     if args.tsa_trust_roots is not None:
@@ -160,7 +222,10 @@ def _verify_timestamps_cmd(store, args) -> int:
 
 
 def _cmd_archive(args) -> int:
-    store = ArchiveStore(args.root)
+    root, rc = _resolve_root(args)
+    if rc:
+        return rc
+    store = ArchiveStore(root)
     engine = ValidationEngine()
     renderer = None
 
@@ -243,14 +308,14 @@ def _cmd_archive(args) -> int:
         return rc
 
     if args.op == "audit":
-        out = store.export_audit_bundle(Path(args.root) / "audit-bundle")
+        out = store.export_audit_bundle(Path(root) / "audit-bundle")
         print(f"Prüfungs-Bundle: {out}")
         return 0
 
     if args.op == "vdoku":
         from .verfahrensdoku import generate_verfahrensdoku
 
-        out_path = args.out or (Path(args.root) / "verfahrensdokumentation.md")
+        out_path = args.out or (Path(root) / "verfahrensdokumentation.md")
         try:
             renderer = HtmlRenderer()
         except FileNotFoundError:
@@ -297,7 +362,11 @@ def main(argv=None) -> int:
     a.set_defaults(func=_cmd_archive)
 
     web = sub.add_parser("serve", help="Web-UI starten")
-    web.add_argument("--root", required=True)
+    web.add_argument(
+        "--root", default=None, help="Archiv-Verzeichnis. Alternative: "
+        "Umgebungsvariable EAH_ROOT — das Flag hat Vorrang.",
+    )
+    _add_tenant_arg(web)
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", type=int, default=8731)
     web.add_argument(
@@ -325,7 +394,10 @@ def _cmd_serve(args) -> int:
     token = args.token or os.environ.get("EAH_TOKEN") or None
     access_log = bool(args.access_log) or _env_flag("EAH_ACCESS_LOG")
 
-    run_server(args.root, args.host, args.port, token=token, access_log=access_log)
+    root, rc = _resolve_root(args)
+    if rc:
+        return rc
+    run_server(str(root), args.host, args.port, token=token, access_log=access_log)
     return 0
 
 

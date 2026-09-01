@@ -71,6 +71,26 @@ python3 scripts/vendor_resources.py
 ./.venv/bin/python -m pytest
 ```
 
+### Mehrmandantenfähigkeit (Archiv-Roots je Mandant)
+
+`--tenant NAME` (oder `EAH_TENANT`; das Flag hat Vorrang) löst das Archiv
+unter `<root>/tenants/<NAME>` auf — jeder Mandant erhält ein vollständig
+isoliertes Archiv (eigene Blobs, eigener Index, eigene Hash-Chain; kein
+gemeinsamer Index). Gilt für alle `eah archive`-Subkommandos und `serve`:
+
+```bash
+./.venv/bin/eah archive --root ./archives --tenant kunterbunt put rechnung.xml
+./.venv/bin/eah archive --root ./archives --tenant kunterbunt verify
+./.venv/bin/eah serve --root ./archives --tenant kunterbunt --port 8731
+```
+
+Hinweise: Der Bestands-Root ohne `--tenant` bleibt unverändert gültig
+(keine Migration nötig). Mandanten-Namen: Buchstaben/Ziffern/`.`/`_`/`-`,
+keine Pfad-Trenner. Ein fehlender Mandanten-Root ist bei Lese-Operationen
+ein klarer Fehler statt eines still leeren Archivs. Die Mandanten-Isolation
+ist eine Root-Trennung — Authentifizierung je Mandant lief der Web-UI
+weiterhin über den globalen Bearer-Token (`--token`/`EAH_TOKEN`).
+
 ### Web-UI-Server absichern (optional)
 
 Ohne weitere Konfiguration verhält sich der Server exakt wie bisher

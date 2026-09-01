@@ -22,7 +22,7 @@
 - [x] Docker/On-Prem-Paket (`Dockerfile`, `docs/deploy-docker.md`)
 - [x] Bulk-Benchmark: 1.354 Belege/min bei voller Pipeline (`docs/benchmark-results.md`)
 - [ ] Webhooks für Fachsoftware (JTL/Handwerk/awork-Klasse)
-- [ ] Mehrmandantenfähigkeit (Archiv-Roots je Mandant)
+- [x] Mehrmandantenfähigkeit (Archiv-Roots je Mandant: `--tenant NAME` / `EAH_TENANT` → isoliertes Archiv unter `<root>/tenants/<NAME>`)
 - [ ] Eingangsordner/E-Mail-Watchers (IMAP) als Ingest-Quellen
 - [ ] DATEV accounting:documents-Weiterleitung valider Belege
 

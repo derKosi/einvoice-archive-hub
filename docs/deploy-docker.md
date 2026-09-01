@@ -22,6 +22,7 @@ docker run -d --name eah \
 | Variable | Default | Bedeutung |
 |---|---|---|
 | `EAH_ROOT` | `/data/archive` | Archivverzeichnis im Container |
+| `EAH_TENANT` | – | Mandant: Archiv unter `$(EAH_ROOT)/tenants/<NAME>` (isolierte Blobs/Index/Chain je Mandant); Backup je Mandant-Verzeichnis |
 
 ## Betriebshinweise (GoBD-Bezug)
 
