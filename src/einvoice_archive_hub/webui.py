@@ -25,6 +25,7 @@ import hmac
 import html
 import json
 import re
+import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
@@ -435,11 +436,25 @@ def build_server(
                 _filename_from_disposition(self.headers.get("Content-Disposition"))
                 or "upload.xml"
             )
+            known_shas = {e.sha256 for e in store.list_entries()}
             entry = store.store(
                 body, res, business=biz, filename=xml_filename,
                 render_view=renderer is not None, engine=renderer,
                 pdf_bytes=pdf_bytes, pdf_filename=pdf_filename,
             )
+            # Webhooks NACH dem Index-Append (fail-open): Fehler ändern den
+            # Ingest-Status nicht, werden aber im Response-Feld "webhooks"
+            # ausgewiesen und auf stderr geloggt — niemals still. Idempotente
+            # Re-Uploads lösen kein "invoice.archived" aus (wie CLI put).
+            from .webhooks import dispatch as dispatch_webhooks
+
+            wh_results = (
+                dispatch_webhooks(root, entry, base_url=f"http://{host}:{port}")
+                if entry.sha256 not in known_shas else []
+            )
+            for wh in wh_results:
+                if wh["status"] != "ok":
+                    print(f"webhook FEHLER {wh['url']}: {wh['detail']}", file=sys.stderr)
             self._send(
                 200,
                 json.dumps(
@@ -450,6 +465,7 @@ def build_server(
                         "findings": len(res.findings),
                         "business": entry.business,
                         "view_url": f"/doc/{entry.doc_id}" if (entry.business or {}).get("view") else None,
+                        "webhooks": wh_results or None,
                     },
                     ensure_ascii=False, indent=2,
                 ).encode("utf-8"),

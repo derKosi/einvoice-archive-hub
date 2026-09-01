@@ -27,6 +27,7 @@ Rechnung.
 | **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku/export-z7`, `serve` |
 | **Web-UI** | Stdlib-Server: Übersicht mit Suche/Datums-/Statusfiltern, Upload-Formular (XML & ZUGFeRD-PDF), Detailseiten, Empty/Error-States; optionale Bearer-Auth (`--token`/`EAH_TOKEN`), Body-Limit 25 MB, opt-in Access-Log |
 | **Z7/GDPdU-Export** | `eah … export-z7`: index.xml (dokumentierte Felder, Encoding, Trennzeichen) + rechnungen.csv + Original-XML-Belege + SHA256SUMS + chain-report |
+| **Webhooks** | Bei erfolgreichem Ingest (CLI `put` & `POST /api/ingest`) POST an konfigurierte Ziele — HMAC-SHA256-signiert, fail-open, Konfiguration je (Mandanten-)Root: siehe Abschnitt „Webhooks“ |
 | **OpenAPI-Spec + SDK** | `openapi.json` (3.1) + `client.py`: Zero-Dependency-Python-Client (ingest/entries/download) |
 | **Docker** | On-Prem-Image (python:3.12-slim), Volume für Archiv, Healthcheck — siehe `docs/deploy-docker.md` |
 | **Benchmark** | `python -m einvoice_archive_hub.benchmark` — gemessen: 1.354 Belege/min bei voller Pipeline (Ergebnisse in `docs/benchmark-results.md`) |
@@ -90,6 +91,53 @@ keine Pfad-Trenner. Ein fehlender Mandanten-Root ist bei Lese-Operationen
 ein klarer Fehler statt eines still leeren Archivs. Die Mandanten-Isolation
 ist eine Root-Trennung — Authentifizierung je Mandant lief der Web-UI
 weiterhin über den globalen Bearer-Token (`--token`/`EAH_TOKEN`).
+
+### Webhooks (Fachsoftware anbinden)
+
+Bei jedem **neu** archivierten Beleg (CLI `put` und `POST /api/ingest`)
+POSTet eah ein JSON-Event an konfigurierte Ziele. Konfiguration liegt je
+Archiv-Root — und damit je Mandant — in `webhooks.json`:
+
+```json
+{"targets": [
+  {"url": "https://fibu.example/hook", "secret": "…", "timeout": 10}
+]}
+```
+
+- **Event**: `invoice.archived` mit `doc_id`, `sha256`, `entry_hash`
+  (Verkettungsnachweis), `received_at`, `valid`, `scenario` und den
+  Strukturdaten (`business`) inkl. `view_url`.
+- **Signatur** (optional, bei `secret`): HMAC-SHA256 über
+  `"<timestamp>.<body>"`, Header `X-EAH-Signature: sha256=<hex>` +
+  `X-EAH-Timestamp` (UNIX-Sekunden, für Replay-Altersprüfung) sowie
+  `X-EAH-Event` / `X-EAH-Doc-Id`.
+- **Fail-open**: Der Versand läuft nach dem append-only Index-Append und
+  kann den Ingest nie scheitern lassen. Fehler werden sichtbar ausgewiesen
+  (CLI-Zeile `webhook [FEHLER] …`, API-Feld `webhooks` im Ingest-Response,
+  stderr im Server) — niemals still.
+- **Idempotenz**: Ein Dedup-Treffer (bereits archivierter Beleg) löst kein
+  Event aus.
+
+Payload-Beispiel:
+
+```json
+{
+  "event": "invoice.archived",
+  "doc_id": "74fb09c609d5fba1",
+  "sha256": "74fb09c609d5fba1…",
+  "entry_hash": "…",
+  "received_at": "2026-09-01T21:40:11.482Z",
+  "filename": "rechnung.xml",
+  "valid": true,
+  "scenario": "XRechnung 3.0.2 (UBL)",
+  "business": {"supplier_name": "…", "total_amount": 119.0},
+  "view_url": "http://127.0.0.1:8731/views/74fb09c609d5fba1.html"
+}
+```
+
+Keine neuen Abhängigkeiten (stdlib `urllib`/`hmac`); nur http/https-Ziele.
+Weder Retry-Queue noch Zustellgarantie — Fachsoftware, die starke
+Zustellung braucht, soll pollen (`GET /api/entries`) statt zu lauschen.
 
 ### Web-UI-Server absichern (optional)
 

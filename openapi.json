@@ -334,6 +334,21 @@
               "string",
               "null"
             ]
+          },
+          "webhooks": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Webhook-Versandstatus je Ziel ({url, status, detail}); null wenn keine Ziele konfiguriert. Fail-open: Fehler aendern den Ingest-Status nicht.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "url": { "type": "string" },
+                "status": { "type": "string", "enum": ["ok", "failed"] },
+                "detail": { "type": "string" }
+              }
+            }
           }
         }
       },

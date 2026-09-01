@@ -24,6 +24,10 @@ docker run -d --name eah \
 | `EAH_ROOT` | `/data/archive` | Archivverzeichnis im Container |
 | `EAH_TENANT` | – | Mandant: Archiv unter `$(EAH_ROOT)/tenants/<NAME>` (isolierte Blobs/Index/Chain je Mandant); Backup je Mandant-Verzeichnis |
 
+Webhooks: Ziele je (Mandanten-)Archiv in `<root>/webhooks.json` konfigurieren
+(siehe README-Abschnitt „Webhooks"); die Datei liegt auf dem Volume und wird
+je Versand frisch gelesen — kein Neustart nötig.
+
 ## Betriebshinweise (GoBD-Bezug)
 
 - Das Volume ist der einzige schreibbare Pfad — Blobs/Indizes außerhalb nicht anfassen (append-only)

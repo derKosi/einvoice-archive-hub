@@ -232,6 +232,10 @@ def _cmd_archive(args) -> int:
     if args.op == "put":
         count = 0
         invalid = 0
+        # Bereits archivierte SHA-256 merken: Idempotente Re-Uploads (Store
+        # gibt den bestehenden Entry zurück) lösen keinen Webhook aus —
+        # "invoice.archived" soll nur echte Neuzugänge melden.
+        known_shas = {e.sha256 for e in store.list_entries()}
         for f in args.files:
             data = Path(f).read_bytes()
             # ZUGFeRD-PDF? -> XML extrahieren; PDF-Bytes werden von store()
@@ -268,6 +272,14 @@ def _cmd_archive(args) -> int:
             view = entry.business.get("view", "-") if entry.business else "-"
             ts = entry.business.get("ts_time", "-") if entry.business else "-"
             print(f"archiviert {entry.doc_id} ({entry.sha256[:12]}…) valid={entry.valid} view={view} ts={ts}")
+            # Webhooks NACH dem Index-Append (fail-open): Fehler werden je
+            # Ziel ausgewiesen, ändern aber weder Archivzustand noch Exit-Code.
+            from .webhooks import dispatch as dispatch_webhooks
+
+            if entry.sha256 not in known_shas:
+                for wh in dispatch_webhooks(root, entry):
+                    mark = "OK" if wh["status"] == "ok" else "FEHLER"
+                    print(f"webhook [{mark:6}] {wh['url']}  {wh['detail']}")
             count += 1
             if not entry.valid:
                 invalid += 1

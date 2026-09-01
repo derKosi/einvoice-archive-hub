@@ -21,7 +21,7 @@
 - [x] OpenAPI-Spec (3.1) + Zero-Dependency-Python-SDK (`client.py`)
 - [x] Docker/On-Prem-Paket (`Dockerfile`, `docs/deploy-docker.md`)
 - [x] Bulk-Benchmark: 1.354 Belege/min bei voller Pipeline (`docs/benchmark-results.md`)
-- [ ] Webhooks für Fachsoftware (JTL/Handwerk/awork-Klasse)
+- [x] Webhooks für Fachsoftware (JTL/Handwerk/awork-Klasse) — `webhooks.json` je (Mandanten-)Root, HMAC-SHA256-signiert (`X-EAH-Signature`), fail-open mit sichtbarem Status (CLI/`webhooks`-API-Feld), Idempotenz (Dedup löst kein Event aus)
 - [x] Mehrmandantenfähigkeit (Archiv-Roots je Mandant: `--tenant NAME` / `EAH_TENANT` → isoliertes Archiv unter `<root>/tenants/<NAME>`)
 - [ ] Eingangsordner/E-Mail-Watchers (IMAP) als Ingest-Quellen
 - [ ] DATEV accounting:documents-Weiterleitung valider Belege

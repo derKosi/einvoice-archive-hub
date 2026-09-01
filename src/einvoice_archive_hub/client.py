@@ -52,6 +52,7 @@ class IngestResult:
     findings: int
     business: dict = field(default_factory=dict)
     view_url: str | None = None
+    webhooks: list[dict] | None = None  # je Ziel {"url", "status", "detail"}; None = keine konfiguriert
 
 
 class ArchiveError(RuntimeError):
@@ -120,7 +121,7 @@ class ArchiveClient:
         return IngestResult(
             doc_id=j["doc_id"], valid=j["valid"], scenario=j.get("scenario"),
             findings=j.get("findings", 0), business=j.get("business", {}),
-            view_url=j.get("view_url"),
+            view_url=j.get("view_url"), webhooks=j.get("webhooks"),
         )
 
     def ingest_file(self, path: str | Path) -> IngestResult:
