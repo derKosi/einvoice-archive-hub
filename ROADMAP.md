@@ -13,7 +13,7 @@
 - [x] RFC 3161 Zeitstempel (TSA-Anbindung, Default freetsa.org via HTTPS; Token-Ablage, Imprint-Prüfung und CMS-Signaturprüfung gegen das im Token enthaltene TSA-Zertifikat)
 - [x] TSA-Zertifikatskette bis zur Vertrauenswurzel + OCSP/CRL-Revokationsprüfung (Kernlogik M3a in `timestamping.verify_token`, Wiring M3b: `eah archive verify --tsa [--tsa-trust-roots …] [--tsa-revocation]`, worst-of-Aggregation, VDoku-Dokumentation der Konfiguration)
 - [x] Verfahrensdokumentation automatisch generiert aus Store-Metadaten (`eah … vdoku`)
-- [ ] TR-ESOR ARS/Evidence-Records (X-ArchivE-Rechnung-Anlehnung)
+- [x] TR-ESOR ARS/Evidence-Records (X-ArchivE-Rechnung-**Anlehnung**, bewusst vereinfacht: periodische Merkle-Bäume über Beleg-Hashes, Root per RFC-3161 zeitgestempelt, append-only Records mit Kette + chain_tip-Verankerung in der GoBD-Hash-Chain, Verifikation gegen Live-Index; `eah archive ers` / `verify --ers`)
 - [x] Z7-Datenzugriff-Export (GDPdU-konformes CSV/DSC-Format; ausgeliefert in v0.3, siehe unten)
 
 ## v0.3 — Connector-Layer & Operationalisierung (teilweise done)

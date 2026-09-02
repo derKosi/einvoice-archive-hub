@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -140,8 +140,7 @@ class TokenVerification:
         }
 
 
-def _build_request(xml_bytes: bytes) -> bytes:
-    digest = hashlib.sha256(xml_bytes).digest()
+def _build_request_for_digest(digest: bytes) -> bytes:
     req = tsp.TimeStampReq(
         {
             "version": 1,
@@ -157,14 +156,33 @@ def _build_request(xml_bytes: bytes) -> bytes:
     return req.dump()
 
 
+def _build_request(xml_bytes: bytes) -> bytes:
+    return _build_request_for_digest(hashlib.sha256(xml_bytes).digest())
+
+
 def request_timestamp(
     xml_bytes: bytes,
     tsa_url: str = DEFAULT_TSA_URL,
     timeout: int = 20,
 ) -> TimestampResult:
     """Fordert einen RFC-3161-Zeitstempel für den Dokument-Hash an."""
+    return request_timestamp_for_digest(
+        hashlib.sha256(xml_bytes).digest(), tsa_url=tsa_url, timeout=timeout
+    )
+
+
+def request_timestamp_for_digest(
+    digest: bytes,
+    tsa_url: str = DEFAULT_TSA_URL,
+    timeout: int = 20,
+) -> TimestampResult:
+    """RFC-3161-Zeitstempel direkt über einen SHA-256-Digest (z. B. ERS-Merkle-Root).
+
+    Digest- Variante für Beweisträger, die kein Dokument-Byte haben —
+    request_timestamp ist der schlanke Dokument-Wrapper.
+    """
     try:
-        req = _build_request(xml_bytes)
+        req = _build_request_for_digest(digest)
         http_req = urllib.request.Request(
             tsa_url,
             data=req,
@@ -172,7 +190,7 @@ def request_timestamp(
         )
         with urllib.request.urlopen(http_req, timeout=timeout) as resp:
             body = resp.read()
-        return parse_timestamp_response(body, xml_bytes)
+        return parse_timestamp_response_for_digest(body, digest)
     except Exception as exc:  # noqa: BLE001
         return TimestampResult(ok=False, error=f"TSA-Anfrage fehlgeschlagen: {type(exc).__name__}: {exc}")
 
@@ -353,7 +371,7 @@ def _http_post_bytes(url: str, payload: bytes, content_type: str, timeout: int) 
 
 
 def _load_trust_roots(
-    trust_roots: list[bytes | str | Path],
+    trust_roots: Sequence[bytes | str | Path],
 ) -> tuple[list[crt_x509.Certificate], list[str]]:
     """Lädt Trust-Anker (PEM/DER-Bytes, PEM-String oder Pfad).
 
@@ -712,7 +730,7 @@ def _check_revocation(path: list[crt_x509.Certificate], now: datetime) -> tuple[
 
 def _chain_and_revocation(
     token_bytes: bytes,
-    trust_roots: list[bytes | str | Path] | None,
+    trust_roots: Sequence[bytes | str | Path] | None,
     check_revocation: bool,
 ) -> tuple[bool | None, str | None, str | None, str | None]:
     """Kettenvalidierung + Widerrufsprüfung für verify_token.
@@ -790,6 +808,19 @@ def verify_token(
     check_revocation — opt-in Widerrufsprüfung per CRL/OCSP
         (revocation/revocation_detail); HTTP-Timeout 10 s.
     """
+    return verify_token_for_digest(
+        token_bytes, hashlib.sha256(xml_bytes).digest(),
+        trust_roots=trust_roots, check_revocation=check_revocation,
+    )
+
+
+def verify_token_for_digest(
+    token_bytes: bytes,
+    digest: bytes,
+    trust_roots: Sequence[bytes | str | Path] | None = None,
+    check_revocation: bool = False,
+) -> TokenVerification:
+    """Digest-Variante von verify_token (z. B. Imprint = ERS-Merkle-Root)."""
     signature_ok, subject, issuer, sig_error = _verify_cms_signature(token_bytes)
     chain_ok: bool | None = None
     chain_detail: str | None = None
@@ -802,7 +833,7 @@ def verify_token(
     try:
         tst = _tst_from_token(token_bytes)
         imprint = bytes(tst["message_imprint"]["hashed_message"])
-        hash_match = imprint == hashlib.sha256(xml_bytes).digest()
+        hash_match = imprint == digest
         return TokenVerification(
             signature_ok=signature_ok,
             hash_match=hash_match,
@@ -833,6 +864,11 @@ def verify_token(
 
 def parse_timestamp_response(token_bytes: bytes, xml_bytes: bytes) -> TimestampResult:
     """Parst eine TSR-Antwort, prüft den Imprint UND die CMS-Signatur."""
+    return parse_timestamp_response_for_digest(token_bytes, hashlib.sha256(xml_bytes).digest())
+
+
+def parse_timestamp_response_for_digest(token_bytes: bytes, digest: bytes) -> TimestampResult:
+    """Digest-Variante von parse_timestamp_response (Imprint vs. gegebenen Digest)."""
     try:
         resp = tsp.TimeStampResp.load(token_bytes)
         status = resp["status"]["status"].native
@@ -846,7 +882,7 @@ def parse_timestamp_response(token_bytes: bytes, xml_bytes: bytes) -> TimestampR
         token = resp["time_stamp_token"]
         tst = token["content"]["encap_content_info"]["content"].parsed
         imprint = bytes(tst["message_imprint"]["hashed_message"])
-        matches = imprint == hashlib.sha256(xml_bytes).digest()
+        matches = imprint == digest
         signature_ok, subject, issuer, sig_error = _verify_cms_signature(token_bytes)
         return TimestampResult(
             ok=True,

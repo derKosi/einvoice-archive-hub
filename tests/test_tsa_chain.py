@@ -192,15 +192,22 @@ class MiniPKI:
         )
         return builder.sign(self.root_key, hashes.SHA256()).public_bytes(Encoding.DER)
 
-    def build_token(self, doc: bytes = DOC, gen_time: datetime | None = None) -> bytes:
-        """Echtes RFC-3161-Token (TimeStampResp/SignedData v3) mit dieser PKI."""
+    def build_token(
+        self, doc: bytes = DOC, gen_time: datetime | None = None,
+        imprint: bytes | None = None,
+    ) -> bytes:
+        """Echtes RFC-3161-Token (TimeStampResp/SignedData v3) mit dieser PKI.
+
+        imprint: roher SHA-256-Digest als Imprint (z. B. ERS-Merkle-Root);
+        Default: Imprint über den SHA-256 des doc-Bytes (wie echte TSA).
+        """
         gen_time = gen_time or datetime.now(timezone.utc)
         tst = tsp.TSTInfo({
             "version": 1,
             "policy": "1.2.3.4.1",
             "message_imprint": {
                 "hash_algorithm": {"algorithm": "sha256"},
-                "hashed_message": hashlib.sha256(doc).digest(),
+                "hashed_message": imprint if imprint is not None else hashlib.sha256(doc).digest(),
             },
             "serial_number": 4711,
             "gen_time": gen_time,

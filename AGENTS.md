@@ -18,7 +18,10 @@ Z7/GDPdU-Export, Benchmark, Lizenzprüfung (On-Prem) + Docker-Compose-Paket.
   `timestamping.py` (TSA/OCSP/CRL), `indexer.py`, `z7export.py`, `zugferd.py`,
   `webhooks.py`, `verfahrensdoku.py`, `webui.py`, `cli.py`, `client.py` (SDK), `benchmark.py`,
   `licensing.py` (Ed25519-Lizenzprüfung, nicht-brickend), `imapwatch.py`
-  (E-Mail-Ingest: Polling, `\Seen` als Fortschrittszeiger, fail-open)
+  (E-Mail-Ingest: Polling, `\Seen` als Fortschrittszeiger, fail-open),
+  `evidencerecords.py` (TR-ESOR-Anlehnung: Merkle-Roots + TSA, append-only,
+  Verifikation gegen Live-Index — Bewusst vereinfacht gegenüber RFC 4998,
+  Vereinfachungen im Modul-Docstring dokumentiert)
 - `dotnet/` — .NET-Bindung (Multi-Targeting)
 - `tests/` — pytest; TSA-Kette testet offline gegen eine Mini-PKI;
   `licensing_testkit.py` = geteilte Signatur-Infrastruktur für Lizenz-Tenancy-Tests
@@ -37,7 +40,7 @@ Z7/GDPdU-Export, Benchmark, Lizenzprüfung (On-Prem) + Docker-Compose-Paket.
 ```bash
 python3 -m venv .venv && ./.venv/bin/pip install -e '.[dev]'
 python3 scripts/vendor_resources.py          # einmalig, vor ersten Tests
-./.venv/bin/python -m pytest                 # 125+ Tests
+./.venv/bin/python -m pytest                 # 175+ Tests
 ./.venv/bin/ruff check src tests scripts     # Lint
 ./.venv/bin/python -m mypy src               # Typen (wie CI)
 ```

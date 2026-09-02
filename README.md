@@ -29,6 +29,7 @@ Rechnung.
 | **Z7/GDPdU-Export** | `eah … export-z7`: index.xml (dokumentierte Felder, Encoding, Trennzeichen) + rechnungen.csv + Original-XML-Belege + SHA256SUMS + chain-report |
 | **Webhooks** | Bei erfolgreichem Ingest (CLI `put` & `POST /api/ingest`) POST an konfigurierte Ziele — HMAC-SHA256-signiert, fail-open, Konfiguration je (Mandanten-)Root: siehe Abschnitt „Webhooks“ |
 | **E-Mail-Eingang (IMAP)** | `eah watch`: Postfach pollen, XML/PDF-Anhänge automatisch archivieren — gleiche Pipeline wie `put` (ZUGFeRD, Webhooks, Lizenz-Gate je Mandant); `\Seen` als Fortschrittszeiger, `--once` für Cron, stdlib-only |
+| **Evidence Records** | `eah archive ers`: periodische Merkle-Bäume über die Beleg-Hashes, Root per RFC-3161 zeitgestempelt — append-only Records, verkettet und mit dem Hash-Chain-Tip verankert; `verify --ers` prüft Records gegen den Live-Index (TR-ESOR-Anlehnung) |
 | **OpenAPI-Spec + SDK** | `openapi.json` (3.1) + `client.py`: Zero-Dependency-Python-Client (ingest/entries/download) |
 | **Lizenzierung** | On-Prem-Lizenzschlüssel: Ed25519-signierte Lizenzdatei, offline prüfbar (kein Telefon-Home); ohne Lizenz Evaluationsmodus (volle Funktion, 1 Mandant); bewusst nicht-brickend — siehe `docs/licensing.md` |
 | **Docker** | On-Prem-Image (python:3.12-slim) + **Docker Compose-Paket** (`.env.example`), Volume für Archiv, Healthcheck — siehe `docs/deploy-docker.md` |

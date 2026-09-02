@@ -104,6 +104,28 @@ def _add_archive(p):
              "EAH_TSA_CHECK_REVOCATION=1. Fehler führen zu 'unbekannt', "
              "niemals zu stillem 'ok'.",
     )
+    verify.add_argument(
+        "--ers",
+        action="store_true",
+        help="Zusätzlich alle Evidence Records prüfen (TR-ESOR-Anlehnung): "
+             "Record-Kette, Positionen gegen Live-Index, Merkle-Root und "
+             "TSA-Token (Imprint + CMS; Kette/Widerruf via --tsa-trust-roots/"
+             "--tsa-revocation). Fehlgeschlagene Records → Exit 1.",
+    )
+
+    ers = sub.add_parser(
+        "ers", help="Evidence Record erzeugen (TR-ESOR-Anlehnung): Merkle-Root "
+        "über die Beleg-Hashes per RFC-3161 zeitstempeln, append-only in "
+        "evidencerecords/ ablegen (Standard: inkrementell, nur neue Einträge)",
+    )
+    ers.add_argument(
+        "--full", action="store_true",
+        help="Nicht nur neue, sondern ALLE Indexeinträge in einen neuen Record nehmen",
+    )
+    ers.add_argument(
+        "--tsa-url", default=None, metavar="URL",
+        help="TSA-Endpunkt (Default: freetsa.org via HTTPS, wie --timestamp beim put)",
+    )
     sub.add_parser("audit", help="Prüfungs-Bundle exportieren (chain-report + blobs)")
 
     vd = sub.add_parser("vdoku", help="Verfahrensdokumentation (GoBD) automatisch generieren")
@@ -251,6 +273,31 @@ def _tenant_license_gate(args) -> int:
     return 0
 
 
+def _verify_ers_cmd(store, args) -> int:
+    """Prüft Evidence Records (--ers). Exit 1 bei mindestens einem 'failed'.
+
+    Gleiches Ergebnismodell wie die TSA-Prüfung: failed wird laut
+    ausgewiesen, niemals still übergangen; ohne Trust-Anker bleibt die
+    Kettenebene 'unbekannt' (wie bei --tsa).
+    """
+    from .evidencerecords import verify_evidence_records
+
+    results = verify_evidence_records(
+        store,
+        trust_roots=_tsa_trust_roots_from(args),
+        check_revocation=bool(args.tsa_revocation or _env_flag("EAH_TSA_CHECK_REVOCATION")),
+    )
+    if not results:
+        print("ERS: keine Evidence Records im Archiv")
+        return 0
+    for v in results:
+        mark = "OK" if v.ok else "FEHLER"
+        print(f"[ERS {mark:6}] {Path(v.record).name}  ({v.detail.get('tsa', '') if not v.errors else '; '.join(v.errors[:2])})")
+    failed = sum(1 for v in results if not v.ok)
+    print(f"ERS-Quote: {len(results) - failed}/{len(results)} OK, {failed} fehlgeschlagen")
+    return 1 if failed else 0
+
+
 def _cmd_archive(args) -> int:
     root, rc = _resolve_root(args)
     if rc:
@@ -350,7 +397,30 @@ def _cmd_archive(args) -> int:
         rc = 0 if ok else 1
         if args.tsa:
             rc = max(rc, _verify_timestamps_cmd(store, args))
+        if args.ers:
+            rc = max(rc, _verify_ers_cmd(store, args))
         return rc
+
+    if args.op == "ers":
+        from .evidencerecords import build_evidence_record
+        from .timestamping import DEFAULT_TSA_URL
+
+        ers_res = build_evidence_record(store, tsa_url=args.tsa_url or DEFAULT_TSA_URL, full=args.full)
+        if ers_res.status == "empty":
+            print("ERS: Archiv ist leer — nichts zu belegen.")
+            return 0
+        if ers_res.status == "nothing_new":
+            print("ERS: keine neuen Einträge seit dem letzten Record (inkrementell; --full für alles).")
+            return 0
+        if not ers_res.ok:
+            print(f"ERS FEHLER: {ers_res.error}")
+            return 1
+        start, end = ers_res.covers or (0, 0)
+        print(
+            f"ERS Record geschrieben: {ers_res.record_path} "
+            f"(Einträge {start}–{end}, Root {(ers_res.merkle_root or '?')[:16]}…, TSA {ers_res.tsa_status})"
+        )
+        return 0
 
     if args.op == "audit":
         out = store.export_audit_bundle(Path(root) / "audit-bundle")
