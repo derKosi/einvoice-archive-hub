@@ -21,6 +21,8 @@ RUN pip install --no-cache-dir --no-deps .
 
 # Archivdaten als Volume
 ENV EAH_ROOT=/data/archive
+# stdout ungepuffert: Startup-/Lizenz-Banner erscheinen sofort in docker logs
+ENV PYTHONUNBUFFERED=1
 VOLUME ["/data/archive"]
 
 EXPOSE 8731

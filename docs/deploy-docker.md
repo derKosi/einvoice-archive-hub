@@ -1,6 +1,26 @@
 # On-Prem-Docker-Deployment (einvoice-archive-hub)
 
-## Schnellstart
+## Schnellstart (Docker Compose, v1.0-Paket)
+
+```bash
+cp .env.example .env        # optional: Port/Token/Mandant setzen
+docker compose up -d --build
+# -> http://localhost:8731   (Health: docker compose ps)
+
+# Lizenz einspielen (optional; ohne Lizenz: Evaluationsmodus, s. docs/licensing.md):
+cp muster-gmbh-license.txt .eah-license/license.txt   # Ordner wird von Compose angelegt
+docker compose restart eah
+# Status im Container:
+docker compose exec eah eah license --root /data/archive status
+```
+
+Konfiguration über `.env` (Vorlage `.env.example`): `EAH_PORT`, `EAH_TOKEN`
+(Bearer-Auth), `EAH_TENANT`, `EAH_ACCESS_LOG`, `EAH_DATA_DIR`
+(Archivdaten, Default `./data-archive`), `EAH_LICENSE_DIR` (Lizenzordner,
+Default `./.eah-license` — bewusst nicht `./license`, das kollidiert auf
+macOS mit der `LICENSE`-Datei im Repo-Root).
+
+## Schnellstart (ohne Compose)
 
 ```bash
 docker build -t einvoice-archive-hub .
@@ -23,6 +43,9 @@ docker run -d --name eah \
 |---|---|---|
 | `EAH_ROOT` | `/data/archive` | Archivverzeichnis im Container |
 | `EAH_TENANT` | – | Mandant: Archiv unter `$(EAH_ROOT)/tenants/<NAME>` (isolierte Blobs/Index/Chain je Mandant); Backup je Mandant-Verzeichnis |
+| `EAH_TOKEN` | – | Bearer-Auth auf allen Endpunkten außer `/healthz` |
+| `EAH_ACCESS_LOG` | – | `1` → access-log.jsonl im Archiv-Root |
+| `EAH_LICENSE` | – | Pfad zur Lizenzdatei (Compose: `/data/license/license.txt`); fehlt → Evaluationsmodus, siehe `docs/licensing.md` |
 
 Webhooks: Ziele je (Mandanten-)Archiv in `<root>/webhooks.json` konfigurieren
 (siehe README-Abschnitt „Webhooks"); die Datei liegt auf dem Volume und wird

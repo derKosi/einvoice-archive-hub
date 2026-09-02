@@ -1,0 +1,36 @@
+# On-Prem-Paket (v1.0): eininvoice-archive-hub mit Compose starten.
+#
+#   cp .env.example .env   # Token/Mandant nach Bedarf setzen
+#   docker compose up -d --build
+#   # Lizenz einspielen (optional, Evaluationsmodus sonst):
+#   cp kunde-license.txt .eah-license/license.txt && docker compose restart eah
+#
+# Details: docs/deploy-docker.md (Compose-Abschnitt) und docs/licensing.md.
+services:
+  eah:
+    build: .
+    image: einvoice-archive-hub:local
+    container_name: eah
+    restart: unless-stopped
+    ports:
+      - "${EAH_PORT:-8731}:8731"
+    environment:
+      # Archiv-Root im Container (Volume unten); Tenant über EAH_TENANT.
+      EAH_ROOT: /data/archive
+      EAH_TENANT: ${EAH_TENANT:-}
+      # Bearer-Auth auf /api/* + UI (leer = keine Auth-Pflicht).
+      EAH_TOKEN: ${EAH_TOKEN:-}
+      # Opt-in Zugriffsprotokoll (access-log.jsonl im Archiv-Root).
+      EAH_ACCESS_LOG: ${EAH_ACCESS_LOG:-}
+      # Lizenz: Datei in ./.eah-license/license.txt ablegen (leerer Ordner
+      # = Evaluationsmodus). Bewusst .eah-license — "./license" kollidiert
+      # auf macOS (Case-insensitive FS) mit der LICENSE-Datei im Repo-Root.
+      EAH_LICENSE: /data/license/license.txt
+    volumes:
+      - ${EAH_DATA_DIR:-./data-archive}:/data/archive
+      - ${EAH_LICENSE_DIR:-./.eah-license}:/data/license:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8731/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
