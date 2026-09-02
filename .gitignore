@@ -14,3 +14,10 @@ validator-config.zip
 .openclaw/
 dotnet/**/bin/
 dotnet/**/obj/
+# On-Prem-Compose-Betrieb (.env.example ist die Vorlage)
+.env
+/data-archive/
+/license/
+# Lizenz-Signing-Keys NIEMALS committen (liegen außerhalb: ~/.eah-licenses/)
+*.pem
+*.key

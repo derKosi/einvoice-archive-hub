@@ -8,11 +8,21 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from einvoice_archive_hub.cli import main
+from licensing_testkit import install_unlimited_license
 
 REPO = Path(__file__).resolve().parents[1]
 DATA = REPO / "data" / "kosuit-testsuite"
 VALID_XML = DATA / "01.01a-INVOICE_ubl.xml"
+
+
+@pytest.fixture(autouse=True)
+def _unlimited_license(tmp_path, monkeypatch):
+    """Unbegrenzte Testlizenz: Tenancy ist hier Gegenstand, nicht das
+    Lizenz-Limit (das wird in test_licensing.py geprüft)."""
+    install_unlimited_license(tmp_path, monkeypatch)
 
 
 def _put(root: Path, tenant: str | None = None, env: dict | None = None, monkeypatch=None) -> int:

@@ -100,7 +100,10 @@ def test_healthz_auth_free_but_everything_else_gated(server_factory):
     status, headers, body = _request(port, "/healthz")
     assert status == 200
     assert headers.get("Content-Type") == "application/json"
-    assert json.loads(body) == {"status": "ok"}
+    doc = json.loads(body)
+    assert doc["status"] == "ok"
+    # Lizenzstatus ohne PII (kein Licensee, kein Pfad); ohne Lizenzdatei: "none"
+    assert doc == {"status": "ok", "license": "none"}
 
     # Strikter Pfad-Match: /healthz/ fällt NICHT unter die Ausnahme
     status, _, _ = _request(port, "/healthz/")
@@ -119,7 +122,7 @@ def test_healthz_auth_free_but_everything_else_gated(server_factory):
     _, port2, _ = server_factory()
     status, _, body = _request(port2, "/healthz")
     assert status == 200
-    assert json.loads(body) == {"status": "ok"}
+    assert json.loads(body)["status"] == "ok"
 
 
 def test_auth_valid_token_grants_all_endpoints(server_factory):

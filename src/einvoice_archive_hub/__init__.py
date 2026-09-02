@@ -10,4 +10,4 @@ angezeigt.
 # Single Source of Truth für die Version (statisch, kein
 # importlib.metadata-Zirkelbezug) — cli.py und pyproject.toml
 # halten denselben Wert.
-__version__ = "0.4.0"
+__version__ = "0.5.0"

@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .engine import ValidationEngine
 from .gobd import ArchiveStore
 from .indexer import extract_business
+from .licensing import License
 
 # Hartes Request-Body-Limit (DoS-Schutz): 25 MB — prüft früh den
 # Content-Length-Header und kappen zusätzlich das tatsächliche Lesen.
@@ -79,13 +80,23 @@ def build_server(
     token: str | None = None,
     access_log: bool = False,
     max_body_bytes: int = MAX_BODY_BYTES,
+    license_info: License | None = None,
 ) -> HTTPServer:
     """Baut den HTTPServer (bind inklusive), startet aber noch nichts.
 
     Für Tests/Embedding nützlich: mit port=0 bekommt man einen freien
     Port (srv.server_address[1]) und kann serve_forever() selbst in
     einem Thread starten — ohne sleep-basiertes Warten auf Fixed-Ports.
+
+    license_info: None → Lizenzstatus wird hier aus EAH_LICENSE bzw.
+    <root>/license.txt aufgelöst (fail-open, siehe licensing.py).
     """
+    from .licensing import find_license
+
+    resolved_license = license_info or find_license(root)[0]
+    license_status = resolved_license.status if resolved_license else "none"
+    license_badge = _license_badge(resolved_license)
+
     store = ArchiveStore(root)
     engine = ValidationEngine()
     try:
@@ -220,7 +231,11 @@ def build_server(
             # vollständig hinter dem Auth-Gate.
             if u.path == "/healthz":
                 self._authed = bool(token) and self._authorized()
-                self._send(200, b'{"status":"ok"}', "application/json")
+                self._send(
+                    200,
+                    json.dumps({"status": "ok", "license": license_status}).encode("utf-8"),
+                    "application/json",
+                )
                 return
 
             if not self._authorized():
@@ -271,6 +286,7 @@ def build_server(
                     .replace("{{v0}}", "selected" if f["valid"] == "0" else "")
                     .replace("{{from}}", _esc(f["date_from"]))
                     .replace("{{to}}", _esc(f["date_to"]))
+                    .replace("{{license_badge}}", license_badge)
                 )
                 self._send(200, page.encode("utf-8"))
                 return
@@ -496,17 +512,36 @@ def run_server(
                 (ts, method, path, status, bytes_out, remote, auth).
     max_body_bytes: Request-Body-Limit (Default MAX_BODY_BYTES = 25 MB),
                 Überschreitung → 413.
+    Lizenz:    aus EAH_LICENSE bzw. <root>/license.txt (fail-open —
+                Status nur sichtbar, nie blockierend; licensing.py).
     """
+    from .licensing import find_license
+
+    license_, license_line = find_license(root)
     server = build_server(
         root, host, port,
         token=token, access_log=access_log, max_body_bytes=max_body_bytes,
+        license_info=license_,
     )
     auth_note = "mit Bearer-Auth" if token else "ohne Auth"
     print(f"einvoice-archive-hub Web-UI: http://{host}:{port}  (Archiv: {root}, {auth_note})")
+    print(f"[LIZENZ] {license_line}")
+    if license_ is None or license_.expired:
+        print("[LIZENZ] Hinweis: Betrieb läuft uneingeschränkt weiter (GoBD-Verfügbarkeit); "
+              "Mandanten-Limit wie Evaluationsmodus. Siehe docs/licensing.md.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+
+
+def _license_badge(license_) -> str:
+    """Fußzeilen-Badge der Übersichtsseite (licensee wird HTML-escaped)."""
+    if license_ is None:
+        return ' · Evaluationsmodus — keine Lizenz aktiv (<code>eah license install …</code>)'
+    state = "ABGELAUFEN" if license_.expired else license_.tier
+    gueltig = f", gültig bis {license_.expires_at}" if license_.expires_at else ", unbefristet"
+    return f' · Lizenz: {_esc(license_.licensee)} ({_esc(state)}{_esc(gueltig)})'
 
 
 def _error_page(msg: str) -> bytes:
@@ -566,7 +601,7 @@ _PAGE = """<!doctype html>
 <tr><th>ID</th><th>Datum</th><th>Lieferant</th><th>Käufer</th><th>Betrag</th><th>Status</th><th>Ansicht</th></tr>
 {{rows}}
 </table>
-<p><small class="meta">API: <code>GET /api/entries?q=&amp;valid=1</code> · <code>POST /api/ingest</code> (XML oder ZUGFeRD-PDF als Body)</small></p>
+<p><small class="meta">API: <code>GET /api/entries?q=&amp;valid=1</code> · <code>POST /api/ingest</code> (XML oder ZUGFeRD-PDF als Body){{license_badge}}</small></p>
 </main>
 <script>
 async function doUpload(){

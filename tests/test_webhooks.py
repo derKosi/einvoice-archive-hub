@@ -195,11 +195,15 @@ def test_put_idempotent_reupload_no_webhook(tmp_path, hook_server):
     assert len(hook_server.requests) == 1
 
 
-def test_webhook_config_per_tenant(tmp_path, hook_server):
+def test_webhook_config_per_tenant(tmp_path, hook_server, monkeypatch):
     """webhooks.json wird aus dem effektiven (Mandanten-)Root gelesen."""
+    from licensing_testkit import install_unlimited_license
+
     base = tmp_path / "arch"
     tenant_root = base / "tenants" / "m1"
     tenant_root.mkdir(parents=True)
+    # Zwei Mandanten → unbegrenzte Testlizenz (Limit gehört nicht in diesen Test)
+    install_unlimited_license(base, monkeypatch)
     # Config nur im Mandanten-Root
     _write_config(tenant_root, [{"url": hook_server.url()}])
 

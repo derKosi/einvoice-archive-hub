@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "einvoice-archive-hub API",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "description": "XML-natives E-Rechnungsarchiv: Ingest (XML/ZUGFeRD-PDF), Validierung nach KoSIT-Pipeline (XRechnung 3.0.2 / EN16931), Strukturdaten-Abfrage, Hash-Chain-Prüfung.",
     "license": {
       "name": "MIT"
@@ -256,7 +256,7 @@
     "/healthz": {
       "get": {
         "summary": "Liveness-Probe (auth-frei)",
-        "description": "Healthcheck für Container-Orchestrierung (Docker HEALTHCHECK). Einzige bewusste Auth-Ausnahme; antwortet ohne Metadaten und ohne Archivinfos.",
+        "description": "Healthcheck für Container-Orchestrierung (Docker HEALTHCHECK). Einzige bewusste Auth-Ausnahme; antwortet ohne Metadaten und ohne Archivinfos. Das Feld 'license' ist ein reiner Statuswert ohne PII (ok = gültige Lizenz, expired = abgelaufen, none = Evaluationsmodus/keine Lizenzdatei gefunden).",
         "security": [],
         "responses": {
           "200": {
@@ -268,6 +268,11 @@
                   "properties": {
                     "status": {
                       "type": "string"
+                    },
+                    "license": {
+                      "type": "string",
+                      "enum": ["ok", "expired", "none"],
+                      "description": "Lizenzstatus (On-Prem, docs/licensing.md); Betrieb ist in allen Zuständen funktionsfähig."
                     }
                   }
                 }

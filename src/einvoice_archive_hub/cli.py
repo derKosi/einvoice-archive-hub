@@ -221,10 +221,43 @@ def _verify_timestamps_cmd(store, args) -> int:
     return 1 if counts["failed"] else 0
 
 
+def _tenant_license_gate(args) -> int:
+    """Lizenz-Gate für die NEUANLAGE eines Mandanten (nur 'put').
+
+    Muss VOR ArchiveStore(root) laufen: Der Store-Konstruktor legt blobs/
+    views an — der Mandanten-Ordner wäre danach bereits "existierend" und
+    die Neuanlage unauffindbar. Bestehende Mandanten bleiben immer
+    beschreibbar (kein Lockout, keine GoBD-Verfügbarkeitsverletzung);
+    Evaluationsmodus: 1 Mandant. Rückgabe: Exit-Code (0 = ok).
+    """
+    if getattr(args, "op", None) != "put":
+        return 0
+    tenant = args.tenant or os.environ.get("EAH_TENANT") or None
+    if not tenant:
+        return 0
+    from .licensing import check_new_tenant_allowed, find_license
+
+    base_root_arg = args.root or os.environ.get("EAH_ROOT")
+    if not base_root_arg:
+        return 0  # _resolve_root hätte ohne Root bereits mit Exit 2 abgebrochen
+    base_root = Path(base_root_arg)
+    if (base_root / "tenants" / tenant).is_dir():
+        return 0  # Bestandsmandant — nie begrenzen
+    lic, _quelle = find_license(base_root)
+    err = check_new_tenant_allowed(base_root, lic)
+    if err:
+        print(f"FEHLER: {err}")
+        return 2
+    return 0
+
+
 def _cmd_archive(args) -> int:
     root, rc = _resolve_root(args)
     if rc:
         return rc
+    gate_rc = _tenant_license_gate(args)
+    if gate_rc:
+        return gate_rc
     store = ArchiveStore(root)
     engine = ValidationEngine()
     renderer = None
@@ -394,8 +427,90 @@ def main(argv=None) -> int:
     )
     web.set_defaults(func=_cmd_serve)
 
+    lic = sub.add_parser("license", help="Lizenz installieren/anzeigen (On-Prem, docs/licensing.md)")
+    _add_license(lic)
+    lic.set_defaults(func=_cmd_license)
+
     args = ap.parse_args(argv)
     return args.func(args)
+
+
+def _license_root(args) -> Path:
+    """Lizenz-Ablageort ist der Basis-Root (kein Mandanten-Pfad, bewusst ohne --tenant)."""
+    return Path(args.root or os.environ.get("EAH_ROOT") or Path.cwd())
+
+
+def _add_license(p):
+    p.add_argument(
+        "--root", default=None, help="Archiv-Basisverzeichnis für die Lizenz-Ablage. "
+        "Alternative: Umgebungsvariable EAH_ROOT — das Flag hat Vorrang.",
+    )
+    sub = p.add_subparsers(dest="op", required=True)
+
+    inst = sub.add_parser("install", help="Lizenzdatei prüfen und als <root>/license.txt ablegen")
+    inst.add_argument("file", help="Signierte Lizenzdatei (-----BEGIN EAH LICENSE-----…)")
+    inst.add_argument("--force", action="store_true", help="Bestehende Lizenz überschreiben")
+
+    sub.add_parser("status", help="Aktive Lizenz anzeigen (EAH_LICENSE → <root>/license.txt)")
+
+    show = sub.add_parser("show", help="Lizenzdatei nur prüfen/anzeigen, ohne sie zu installieren")
+    show.add_argument("file", help="Signierte Lizenzdatei")
+
+
+def _cmd_license(args) -> int:
+    from .licensing import (
+        LICENSE_FILENAME,
+        count_tenants,
+        find_license,
+        load_license_file,
+    )
+
+    root = _license_root(args)
+
+    if args.op == "install":
+        try:
+            lic = load_license_file(args.file)
+        except ValueError as exc:
+            print(f"FEHLER: Lizenz UNGÜLTIG — {exc}")
+            return 1
+        target = root / LICENSE_FILENAME
+        if target.exists() and not args.force:
+            print(f"FEHLER: {target} existiert bereits (--force zum Überschreiben).")
+            return 2
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(Path(args.file).read_text(encoding="utf-8"), encoding="utf-8")
+        abl = f"gültig bis {lic.expires_at}" if lic.expires_at else "unbefristet"
+        limit = lic.max_tenants if lic.max_tenants is not None else "unbegrenzt"
+        print(f"Lizenz installiert: {target}")
+        print(f"  {lic.license_id} · {lic.licensee} · tier={lic.tier} · {abl} · Mandanten: {limit}")
+        return 0
+
+    if args.op == "status":
+        active, quelle = find_license(root)
+        print(f"Quelle: {quelle}")
+        if active is None:
+            tenants = count_tenants(root)
+            print(f"Evaluationsmodus: Mandanten aktiv {tenants}, Limit 1, volle Funktion.")
+            return 0
+        abl = f"gültig bis {active.expires_at}" if active.expires_at else "unbefristet"
+        zustand = "ABGELAUFEN (Betrieb läuft weiter, neues Mandanten-Limit wie Evaluationsmodus)" if active.expired else "OK"
+        limit_now = active.effective_max_tenants
+        print(f"Lizenz: {active.license_id} · {active.licensee} · tier={active.tier} · {abl} · Status: {zustand}")
+        print(f"Mandanten: aktiv {count_tenants(root)}, Limit {limit_now if limit_now is not None else 'unbegrenzt'}")
+        if active.expired:
+            print("Erneuerung: neue Lizenzdatei mit 'eah license install --force …' einspielen.")
+        return 0
+
+    # show
+    try:
+        lic = load_license_file(args.file)
+    except ValueError as exc:
+        print(f"FEHLER: Lizenz UNGÜLTIG — {exc}")
+        return 1
+    abl = f"gültig bis {lic.expires_at}" if lic.expires_at else "unbefristet"
+    limit = lic.max_tenants if lic.max_tenants is not None else "unbegrenzt"
+    print(f"{lic.license_id} · {lic.licensee} · tier={lic.tier} · ausgestellt {lic.issued_at} · {abl} · Mandanten: {limit} · Status: {lic.status.upper()}")
+    return 0
 
 
 def _cmd_serve(args) -> int:
