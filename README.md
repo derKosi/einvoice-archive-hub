@@ -24,12 +24,13 @@ Rechnung.
 | **GoBD-Archiv-Store** | Content-addressed Blobs (SHA-256), append-only JSONL-Index, **Tamper-evidente Hash-Chain** (Genesis → jeder Eintrag verknüpft den vorherigen), idempotente Aufnahme |
 | **Struktur-Index** | Extraktion von BT-Kernfeldern aus UBL *und* UN/CEFACT CII (Nummer, Datum, Lieferant, Käufer, Leitweg-ID, Netto/USt/Brutto, Währung) → abfragbar & aggregierbar |
 | **Viewer** | Offizieller KoSIT XRechnung-Viewer (Apache-2.0) als eingebettete HTML-Ansicht jedes archivierten Dokuments |
-| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku/export-z7`, `serve` |
+| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku/export-z7`, `license install/status/show`, `serve` |
 | **Web-UI** | Stdlib-Server: Übersicht mit Suche/Datums-/Statusfiltern, Upload-Formular (XML & ZUGFeRD-PDF), Detailseiten, Empty/Error-States; optionale Bearer-Auth (`--token`/`EAH_TOKEN`), Body-Limit 25 MB, opt-in Access-Log |
 | **Z7/GDPdU-Export** | `eah … export-z7`: index.xml (dokumentierte Felder, Encoding, Trennzeichen) + rechnungen.csv + Original-XML-Belege + SHA256SUMS + chain-report |
 | **Webhooks** | Bei erfolgreichem Ingest (CLI `put` & `POST /api/ingest`) POST an konfigurierte Ziele — HMAC-SHA256-signiert, fail-open, Konfiguration je (Mandanten-)Root: siehe Abschnitt „Webhooks“ |
 | **OpenAPI-Spec + SDK** | `openapi.json` (3.1) + `client.py`: Zero-Dependency-Python-Client (ingest/entries/download) |
-| **Docker** | On-Prem-Image (python:3.12-slim), Volume für Archiv, Healthcheck — siehe `docs/deploy-docker.md` |
+| **Lizenzierung** | On-Prem-Lizenzschlüssel: Ed25519-signierte Lizenzdatei, offline prüfbar (kein Telefon-Home); ohne Lizenz Evaluationsmodus (volle Funktion, 1 Mandant); bewusst nicht-brickend — siehe `docs/licensing.md` |
+| **Docker** | On-Prem-Image (python:3.12-slim) + **Docker Compose-Paket** (`.env.example`), Volume für Archiv, Healthcheck — siehe `docs/deploy-docker.md` |
 | **Benchmark** | `python -m einvoice_archive_hub.benchmark` — gemessen: 1.354 Belege/min bei voller Pipeline (Ergebnisse in `docs/benchmark-results.md`) |
 
 ## Quickstart
@@ -162,6 +163,24 @@ Ohne weitere Konfiguration verhält sich der Server exakt wie bisher
 - **Access-Log-Felder**: `ts` (ISO-8601 UTC), `method`, `path`, `status`,
   `bytes_out`, `remote`, `auth`. Schreibfehler im Log stoppen den Server nicht.
 
+## Lizenzierung (On-Prem, optional)
+
+Offline-verifizierbare, Ed25519-signierte Lizenzdatei — kein Telefon-Home.
+Ohne Lizenz läuft alles im **Evaluationsmodus** (volle Funktion, 1 Mandant);
+die Lizenz setzt Mandanten-Limit/Ablauf und den sichtbaren Status. Bewusst
+nicht-brickend: Archivzugriff scheitert nie an einer Lizenzprüfung.
+
+```bash
+./.venv/bin/eah license show kunde-license.txt      # nur prüfen
+./.venv/bin/eah license install kunde-license.txt   # → <root>/license.txt
+./.venv/bin/eah license status                      # Quelle, Ablauf, Mandanten-Limit
+#    Ablageorte: EAH_LICENSE (Pfad, Compose-Default) → <root>/license.txt
+```
+
+Details (Modell, Tiers, Signier-Workflow des Lizenzgebers, Key-Rotation):
+`docs/licensing.md`. On-Prem-Paket: `docker compose up` siehe
+`docs/deploy-docker.md`.
+
 ## Architektur
 
 ```
@@ -173,6 +192,7 @@ XML (UBL Invoice/CreditNote | UN/CEFACT CII)
   ├─ indexer.py    Strukturdaten: BT-Kernfelder → dict (UBL & CII)
   ├─ gobd.py       Append-only Store: Blob(sha256) + Index-Hash-Chain + Audit-Bundle
   ├─ viewer.py     UBL/CII → XR-Zwischenformat → HTML (offizieller KoSIT-Viewer)
+  ├─ licensing.py  Ed25519-Lizenzprüfung (On-Prem; fail-open, docs/licensing.md)
   └─ webui.py      HTTP: Übersicht, Ingest-API, Viewer, Blobs
 ```
 
@@ -202,5 +222,5 @@ Ursprungsprojekte — Details in `NOTICE.md`.
 
 ## Status
 
-v0.4.0 — + API-Härtung (optionale Bearer-Auth, Body-Limit 25 MB, opt-in Access-Log), PDF-Retention über alle Ingest-Pfade, tolerantes Laden/Quarantäne, `verify --deep`; TSA-Signaturprüfung (CMS gegen im Token enthaltenes Zertifikat, HTTPS-Default); 56 Testfunktionen Python + 7 xUnit-Fakten .NET.
+v0.5.0 — + Lizenzierung (Ed25519-Lizenzdateien, `eah license …`, Evaluationsmodus, nicht-brickend, `docs/licensing.md`), On-Prem-Paket (`docker-compose.yml` + `.env.example`); API-Härtung (optionale Bearer-Auth, Body-Limit 25 MB, opt-in Access-Log), PDF-Retention über alle Ingest-Pfade, tolerantes Laden/Quarantäne, `verify --deep`; TSA-Signaturprüfung (CMS gegen im Token enthaltenes Zertifikat, HTTPS-Default); Multi-Tenant + Webhooks (HMAC-SHA256); Bulk 6.800–7.200 Belege/min (`docs/benchmark-results.md`).
 Nächste Schritte: `ROADMAP.md`.

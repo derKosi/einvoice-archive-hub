@@ -10,27 +10,35 @@ Dieses Modul archiviert das **Original-XML** als primären Beweisträger (GoBD-k
 Komponenten: KoSIT-äquivalente Validierung (XSD via lxml + Schematron via SaxonC-HE,
 **ohne Java**), ZUGFeRD-Ingest (PDF/A-3), RFC-3161-Zeitstempel, GoBD-Hash-Chain-Store,
 Struktur-Index (UBL & CII), offizieller KoSIT-Viewer, Web-UI, CLI (`eah`), Python-SDK,
-Z7/GDPdU-Export, Benchmark.
+Z7/GDPdU-Export, Benchmark, Lizenzprüfung (On-Prem) + Docker-Compose-Paket.
 
 ## Struktur
 
 - `src/einvoice_archive_hub/` — Kern: `engine.py` (Validierung), `gobd.py` (Store),
   `timestamping.py` (TSA/OCSP/CRL), `indexer.py`, `z7export.py`, `zugferd.py`,
-  `webhooks.py`, `verfahrensdoku.py`, `webui.py`, `cli.py`, `client.py` (SDK), `benchmark.py`
+  `webhooks.py`, `verfahrensdoku.py`, `webui.py`, `cli.py`, `client.py` (SDK), `benchmark.py`,
+  `licensing.py` (Ed25519-Lizenzprüfung, nicht-brickend)
 - `dotnet/` — .NET-Bindung (Multi-Targeting)
-- `tests/` — pytest; TSA-Kette testet offline gegen eine Mini-PKI
+- `tests/` — pytest; TSA-Kette testet offline gegen eine Mini-PKI;
+  `licensing_testkit.py` = geteilte Signatur-Infrastruktur für Lizenz-Tenancy-Tests
 - `scripts/vendor_resources.py` — **muss einmalig laufen**: vendor't die offiziellen
   KoSIT/XRechnung-Referenz-Ressourcen (Quellen & Lizenzen: `NOTICE.md`)
+- `scripts/license-keygen.py` / `scripts/license-sign.py` — Lizenz-Signing
+  (nur Lizenzgeber; privater Key unter `~/.eah-licenses/`, NIEMALS im Repo)
+- `docker-compose.yml` + `.env.example` — On-Prem-Paket (v1.0);
+  Lizenzordner-Default `./.eah-license` (NICHT `./license` — kollidiert auf
+  macOS mit der `LICENSE`-Datei)
 - `data/kosuit-testsuite/` — Testbelege; `docs/` — u. a. Benchmark-Ergebnisse,
-  `docs/deploy-docker.md`
+  `docs/deploy-docker.md`, `docs/licensing.md`
 
 ## Setup / Test
 
 ```bash
 python3 -m venv .venv && ./.venv/bin/pip install -e '.[dev]'
 python3 scripts/vendor_resources.py          # einmalig, vor ersten Tests
-./.venv/bin/python -m pytest                 # 75+ Tests
-./.venv/bin/ruff check src tests             # Lint
+./.venv/bin/python -m pytest                 # 125+ Tests
+./.venv/bin/ruff check src tests scripts     # Lint
+./.venv/bin/python -m mypy src               # Typen (wie CI)
 ```
 
 Python ≥ 3.9 (`pyproject.toml`). CLI-Beispiele siehe README-Quickstart
@@ -57,5 +65,11 @@ Python ≥ 3.9 (`pyproject.toml`). CLI-Beispiele siehe README-Quickstart
   fail-open — Versandfehler dürfen den Ingest NIEMALS scheitern lassen, müssen
   aber sichtbar bleiben (CLI-Zeile, `webhooks`-Feld im Ingest-Response).
   Signatur: HMAC-SHA256 über `<ts>.<body>`; Dedup-Treffer lösen kein Event aus.
+- **Lizenzierung** (`licensing.py`, `docs/licensing.md`): strikt
+  nicht-brickend — fehlende/abgelaufene/ungültige Lizenzen dürfen Archiv-
+  Zugriff NIEMALS blockieren (GoBD-Verfügbarkeit); Limit trifft nur die
+  NEUANLAGE von Mandanten, Bestandsmandanten bleiben immer nutzbar.
+  Privater Signing-Key (`~/.eah-licenses/`) und Kunden-Lizenzdateien nie
+  committen (`.gitignore` deckt `*.pem`/`license/`/`.env` ab).
 - Keine neuen Third-Party-Dependencies ohne Absprache (Webhooks/Benchmark
   laufen bewusst stdlib-only).

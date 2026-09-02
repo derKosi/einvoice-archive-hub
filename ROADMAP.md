@@ -32,7 +32,7 @@
 - [x] API-Härtung: optionale Bearer-Auth (`--token`/`EAH_TOKEN`), Request-Body-Limit 25 MB (HTTP 413), opt-in Access-Log (JSONL im Archiv-Root)
 - [x] SDK: Content-Disposition mit Dateinamen (pdf_filename beim PDF-, Entry-Dateiname beim XML-Ingest)
 
-## v1.0 — White-Label-Embedding
+## v1.0 — White-Label-Embedding (done)
 - [x] Python-SDK + OpenAPI-Spec der Web-API (v0.3 ausgeliefert: client.py, openapi.json)
-- [ ] On-Prem-Paketierung (Docker Compose), Lizenzschlüssel
+- [x] On-Prem-Paketierung (Docker Compose + `.env.example`), Lizenzschlüssel (Ed25519-signierte Lizenzdateien, offline prüfbar; Evaluationsmodus ohne Lizenz; bewusst nicht-brickend — nur Mandanten-Neuanlage wird begrenzt, siehe docs/licensing.md)
 - [x] Performance: SaxonC-Pooling (Processor + kompilierte XSLTs pro Engine gecacht, Dokument wird einmal statt je Schematron geparst) — Bulk 6.800–7.200 Belege/min, siehe docs/benchmark-results.md
