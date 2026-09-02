@@ -230,8 +230,8 @@ def _tenant_license_gate(args) -> int:
     beschreibbar (kein Lockout, keine GoBD-Verfügbarkeitsverletzung);
     Evaluationsmodus: 1 Mandant. Rückgabe: Exit-Code (0 = ok).
     """
-    if getattr(args, "op", None) != "put":
-        return 0
+    if getattr(args, "op", None) not in ("put", None):
+        return 0  # Lese-Operationen (list/verify/…) begrenzen — nur erzeugende Pfade: put + watch (op=None)
     tenant = args.tenant or os.environ.get("EAH_TENANT") or None
     if not tenant:
         return 0
@@ -431,6 +431,10 @@ def main(argv=None) -> int:
     _add_license(lic)
     lic.set_defaults(func=_cmd_license)
 
+    w = sub.add_parser("watch", help="IMAP-Postfach pollen: XML/PDF-Anhänge automatisch archivieren (ROADMAP v0.3)")
+    _add_watch(w)
+    w.set_defaults(func=_cmd_watch)
+
     args = ap.parse_args(argv)
     return args.func(args)
 
@@ -455,6 +459,109 @@ def _add_license(p):
 
     show = sub.add_parser("show", help="Lizenzdatei nur prüfen/anzeigen, ohne sie zu installieren")
     show.add_argument("file", help="Signierte Lizenzdatei")
+
+
+def _add_watch(p):
+    p.add_argument(
+        "--root", default=None, help="Archiv-Verzeichnis. Alternative: "
+        "Umgebungsvariable EAH_ROOT — das Flag hat Vorrang.",
+    )
+    _add_tenant_arg(p)
+    p.add_argument(
+        "--imap-host", default=None,
+        help="IMAP-Server-Hostname. Alternative: EAH_IMAP_HOST — das Flag hat Vorrang.",
+    )
+    p.add_argument(
+        "--imap-port", type=int, default=None,
+        help="IMAP-Port (Default: 993 mit TLS, 143 ohne). Alternative: EAH_IMAP_PORT.",
+    )
+    p.add_argument(
+        "--imap-user", default=None,
+        help="IMAP-Login. Alternative: EAH_IMAP_USER — das Flag hat Vorrang.",
+    )
+    p.add_argument(
+        "--imap-folder", default=None, help="Postfach-Ordner (Default: INBOX). Alternative: EAH_IMAP_FOLDER.",
+    )
+    p.add_argument(
+        "--imap-interval", type=int, default=None,
+        help="Poll-Intervall in Sekunden (Default: 300, Minimum 10). Alternative: EAH_IMAP_INTERVAL.",
+    )
+    p.add_argument(
+        "--imap-no-tls", action="store_true",
+        help="TLS deaktivieren (z. B. lokaler Dovecot im Netz) — Port-Default wird 143. "
+             "Alternative: EAH_IMAP_NO_TLS=1.",
+    )
+    p.add_argument(
+        "--imap-password-file", default=None, metavar="PFAD",
+        help="IMAP-Passwort aus Datei (erste nicht-leere Zeile). Bewusst kein "
+             "--imap-password: Passwörter erscheinen in Prozesslisten (ps). "
+             "Alternative: EAH_IMAP_PASSWORD — die Datei hat Vorrang.",
+    )
+    p.add_argument(
+        "--once", action="store_true",
+        help="Genau ein Durchlauf, dann Ende (cron-/systemd-tauglich); "
+             "Exit 1 wenn während des Laufs Fehler auftraten (Alert-Signal).",
+    )
+
+
+def _env_int(name: str) -> int | None:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"WARNUNG: {name}={raw!r} ist keine Zahl — Default wird verwendet.")
+        return None
+
+
+def _cmd_watch(args) -> int:
+    from .imapwatch import MailConfig, watch
+
+    host = args.imap_host or os.environ.get("EAH_IMAP_HOST")
+    user = args.imap_user or os.environ.get("EAH_IMAP_USER")
+    password = (os.environ.get("EAH_IMAP_PASSWORD") or "").strip()
+    if args.imap_password_file:
+        try:
+            lines = [ln.strip() for ln in Path(args.imap_password_file).read_text(encoding="utf-8").splitlines()]
+        except OSError as exc:
+            print(f"FEHLER: Passwort-Datei nicht lesbar: {exc}")
+            return 2
+        password = next((ln for ln in lines if ln), "")
+
+    if not (host and user and password):
+        missing = [
+            flag for flag, val in (
+                ("--imap-host (EAH_IMAP_HOST)", host),
+                ("--imap-user (EAH_IMAP_USER)", user),
+                ("Passwort (--imap-password-file / EAH_IMAP_PASSWORD)", password),
+            ) if not val
+        ]
+        print("FEHLER: IMAP-Zugang unvollständig — fehlt: " + "; ".join(missing))
+        return 2
+
+    no_tls = args.imap_no_tls or _env_flag("EAH_IMAP_NO_TLS")
+    cfg = MailConfig(
+        host=host,
+        user=user,
+        password=password,
+        port=args.imap_port or _env_int("EAH_IMAP_PORT") or (143 if no_tls else 993),
+        folder=args.imap_folder or os.environ.get("EAH_IMAP_FOLDER") or "INBOX",
+        use_tls=not no_tls,
+        interval=args.imap_interval or _env_int("EAH_IMAP_INTERVAL") or 300,
+    )
+
+    root, rc = _resolve_root(args)
+    if rc:
+        return rc
+    gate_rc = _tenant_license_gate(args)
+    if gate_rc:
+        return gate_rc
+    try:
+        return watch(cfg, str(root), once=args.once)
+    except KeyboardInterrupt:
+        print("\nIMAP-Watcher beendet.")
+        return 0
 
 
 def _cmd_license(args) -> int:

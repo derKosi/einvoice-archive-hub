@@ -28,6 +28,7 @@ Rechnung.
 | **Web-UI** | Stdlib-Server: Übersicht mit Suche/Datums-/Statusfiltern, Upload-Formular (XML & ZUGFeRD-PDF), Detailseiten, Empty/Error-States; optionale Bearer-Auth (`--token`/`EAH_TOKEN`), Body-Limit 25 MB, opt-in Access-Log |
 | **Z7/GDPdU-Export** | `eah … export-z7`: index.xml (dokumentierte Felder, Encoding, Trennzeichen) + rechnungen.csv + Original-XML-Belege + SHA256SUMS + chain-report |
 | **Webhooks** | Bei erfolgreichem Ingest (CLI `put` & `POST /api/ingest`) POST an konfigurierte Ziele — HMAC-SHA256-signiert, fail-open, Konfiguration je (Mandanten-)Root: siehe Abschnitt „Webhooks“ |
+| **E-Mail-Eingang (IMAP)** | `eah watch`: Postfach pollen, XML/PDF-Anhänge automatisch archivieren — gleiche Pipeline wie `put` (ZUGFeRD, Webhooks, Lizenz-Gate je Mandant); `\Seen` als Fortschrittszeiger, `--once` für Cron, stdlib-only |
 | **OpenAPI-Spec + SDK** | `openapi.json` (3.1) + `client.py`: Zero-Dependency-Python-Client (ingest/entries/download) |
 | **Lizenzierung** | On-Prem-Lizenzschlüssel: Ed25519-signierte Lizenzdatei, offline prüfbar (kein Telefon-Home); ohne Lizenz Evaluationsmodus (volle Funktion, 1 Mandant); bewusst nicht-brickend — siehe `docs/licensing.md` |
 | **Docker** | On-Prem-Image (python:3.12-slim) + **Docker Compose-Paket** (`.env.example`), Volume für Archiv, Healthcheck — siehe `docs/deploy-docker.md` |
@@ -162,6 +163,32 @@ Ohne weitere Konfiguration verhält sich der Server exakt wie bisher
   (Content-Length wird früh geprüft, das Lesen zusätzlich gekappt) → 413.
 - **Access-Log-Felder**: `ts` (ISO-8601 UTC), `method`, `path`, `status`,
   `bytes_out`, `remote`, `auth`. Schreibfehler im Log stoppen den Server nicht.
+
+## E-Mail-Eingang als Ingest-Quelle (IMAP)
+
+`eah watch` pollt ein Postfach und archiviert XML-/PDF-Anhänge automatisch —
+mit derselben Semantik wie `eah archive put` (Validierung, append-only Store,
+ZUGFeRD-PDF-Retention, Webhooks, Mandanten-Lizenz-Gate).
+
+```bash
+# Dauerbetrieb (Poll alle 300 s):
+EAH_IMAP_HOST=imap.mandant.de EAH_IMAP_USER=archiv@mandant.de \
+EAH_IMAP_PASSWORD=… ./.venv/bin/eah watch --root ./archives/mandant1
+
+# Cron: genau ein Durchlauf, Exit 1 bei Fehlern (Alert-Signal):
+*/5 * * * * eah watch --root /data/archive --once
+```
+
+- **Fortschritt über `\Seen`**: nur ungelesene Mails; nach der Verarbeitung
+  (auch bei Fehlern — Log bleibt sichtbar) wird gelesen markiert, nichts
+  wird endlos wiederholt. Mails ohne passende Anhänge gelten als bearbeitet.
+- **Konfiguration**: `--imap-host/--imap-user` oder `EAH_IMAP_*`-Env-Variablen;
+  Passwort bewusst nur per `EAH_IMAP_PASSWORD` oder `--imap-password-file`
+  (nicht als CLI-Flag — ps-Auslesung). Default Port 993/TLS,
+  `--imap-no-tls` für lokale Server. `--tenant`/`EAH_TENANT` wirkt wie
+  bei `put` (isoliertes Mandanten-Archiv).
+- **Fail-open**: Netz-/IMAP-Störungen beenden den Dauerbetrieb nicht
+  (Log + nächster Poll).
 
 ## Lizenzierung (On-Prem, optional)
 

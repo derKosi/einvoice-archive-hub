@@ -23,7 +23,7 @@
 - [x] Bulk-Benchmark: 1.354 Belege/min bei voller Pipeline (`docs/benchmark-results.md`)
 - [x] Webhooks für Fachsoftware (JTL/Handwerk/awork-Klasse) — `webhooks.json` je (Mandanten-)Root, HMAC-SHA256-signiert (`X-EAH-Signature`), fail-open mit sichtbarem Status (CLI/`webhooks`-API-Feld), Idempotenz (Dedup löst kein Event aus)
 - [x] Mehrmandantenfähigkeit (Archiv-Roots je Mandant: `--tenant NAME` / `EAH_TENANT` → isoliertes Archiv unter `<root>/tenants/<NAME>`)
-- [ ] Eingangsordner/E-Mail-Watchers (IMAP) als Ingest-Quellen
+- [x] Eingangsordner/E-Mail-Watchers (IMAP) als Ingest-Quellen (`eah watch`: Polling statt IDLE, `\Seen` als Fortschrittszeiger, XML/PDF-Anhänge durch dieselbe Pipeline wie `put`, `--once` cron-tauglich mit Alert-Exit-Code, stdlib-only)
 - [ ] DATEV accounting:documents-Weiterleitung valider Belege
 
 ## v0.4 — Härtung & Ingest-Robustheit (done)

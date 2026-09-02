@@ -17,7 +17,8 @@ Z7/GDPdU-Export, Benchmark, Lizenzprüfung (On-Prem) + Docker-Compose-Paket.
 - `src/einvoice_archive_hub/` — Kern: `engine.py` (Validierung), `gobd.py` (Store),
   `timestamping.py` (TSA/OCSP/CRL), `indexer.py`, `z7export.py`, `zugferd.py`,
   `webhooks.py`, `verfahrensdoku.py`, `webui.py`, `cli.py`, `client.py` (SDK), `benchmark.py`,
-  `licensing.py` (Ed25519-Lizenzprüfung, nicht-brickend)
+  `licensing.py` (Ed25519-Lizenzprüfung, nicht-brickend), `imapwatch.py`
+  (E-Mail-Ingest: Polling, `\Seen` als Fortschrittszeiger, fail-open)
 - `dotnet/` — .NET-Bindung (Multi-Targeting)
 - `tests/` — pytest; TSA-Kette testet offline gegen eine Mini-PKI;
   `licensing_testkit.py` = geteilte Signatur-Infrastruktur für Lizenz-Tenancy-Tests
