@@ -134,6 +134,50 @@ def _add_archive(p):
     z7 = sub.add_parser("export-z7", help="Z7/GDPdU-Export für die Betriebsprüfung (index.xml + CSV + Belege)")
     z7.add_argument("--out", default=None, help="Ausgabepfad; Default: <root>/z7-export")
 
+    dv = sub.add_parser(
+        "export-datev",
+        help="DATEV-Weiterleitung valider Belege: Export-Bundle (belege/, manifest.csv, "
+             "SHA256SUMS, chain-report.json); optional --push an DATEV accounting:documents",
+    )
+    dv.add_argument("--out", default=None, help="Ausgabepfad; Default: <root>/datev-export")
+    dv.add_argument(
+        "--include-pdf", action="store_true",
+        help="ZUGFeRD-PDF-Blobs mitskopieren (Bundle) bzw. als zusätzliches Dokument übertragen (--push)",
+    )
+    dv.add_argument(
+        "--push", action="store_true",
+        help="Live-Übertragung an DATEV accounting:documents (Bearer-Token nötig; "
+             "nur valide Belege; Upload-Namen sind SHA-256-basiert)",
+    )
+    dv.add_argument(
+        "--dry-run", action="store_true",
+        help="Nur anzeigen, was übertragen würde (PLAN/SKIP) — kein Netz, kein Log; "
+             "ohne --push gleichbedeutend mit --push --dry-run",
+    )
+    dv.add_argument(
+        "--all", action="store_true",
+        help="Bereits übertragene Belege erneut übertragen (Default: gemäß "
+             "datev-push-log.jsonl überspringen)",
+    )
+    dv.add_argument(
+        "--client-id", default=None, metavar="ID",
+        help="DATEV client-id (<BeraterNr>-<MandantNr>); überschreibt datev.json",
+    )
+    dv.add_argument(
+        "--document-type", default=None, metavar="TYP",
+        help="DATEV-Belegtyp für ALLE Belege; ersetzt die document_types-Zuordnung aus datev.json",
+    )
+    dv.add_argument(
+        "--base-url", default=None, metavar="URL",
+        help="Abweichende API-Basis (Sandbox/Test/Mock); überschreibt datev.json",
+    )
+    dv.add_argument(
+        "--token-file", default=None, metavar="PFAD",
+        help="Bearer-Token aus Datei (erste nicht-leere Zeile). Bewusst kein --token: "
+             "Token erscheinen in Prozesslisten (ps). Alternative: EAH_DATEV_TOKEN — "
+             "die Datei hat Vorrang.",
+    )
+
     q = sub.add_parser("query", help="Strukturdaten-Abfrage (Aggregation)")
     q.add_argument("field", help="Feld, z. B. tax_amount, total_amount, net_amount")
     q.add_argument("--by", default="supplier_name", help="Gruppierungsfeld")
@@ -446,6 +490,63 @@ def _cmd_archive(args) -> int:
         print(f"Z7-Export: {out} (index.xml, rechnungen.csv, belege/, SHA256SUMS, chain-report.json)")
         return 0
 
+    if args.op == "export-datev":
+        from .datevexport import (
+            PUSH_LOG_NAME,
+            export_datev,
+            load_config,
+            preflight,
+            push_entries,
+            select_entries,
+        )
+
+        cfg = load_config(root, client_id=args.client_id, document_type=args.document_type, base_url=args.base_url)
+        out = export_datev(store, args.out, include_pdf=args.include_pdf, cfg=cfg)
+        print(f"DATEV-Export: {out} (belege/, manifest.csv, SHA256SUMS, chain-report.json)")
+
+        # Ohne --push/--dry-run endet der Auftrag hier beim Bundle.
+        if not (args.push or args.dry_run):
+            return 0
+
+        entries = select_entries(store)
+        if not entries:
+            print("DATEV-Push: keine validen Belege im Archiv — nichts zu übertragen.")
+            return 0
+
+        # Preflight VOR dem ersten Netzaufruf: kein Teil-Push unter falschem
+        # oder fehlendem Belegtyp (Exit 2, noch kein Upload versucht).
+        for msg in preflight(cfg, entries):
+            print(f"FEHLER: {msg}")
+            return 2
+
+        token = _datev_token(args)
+        if token is None and not args.dry_run:
+            print("FEHLER: kein DATEV-Token angegeben (--token-file oder EAH_DATEV_TOKEN) — "
+                  "bewusst kein --token-Flag: Token erscheinen in Prozesslisten (ps).")
+            return 2
+
+        log_path = Path(root) / PUSH_LOG_NAME
+        report = push_entries(
+            store, cfg, token or "",
+            include_pdf=args.include_pdf, force_all=args.all, dry_run=bool(args.dry_run),
+            log_path=log_path,
+        )
+        marks = {"pushed": "OK", "duplicate": "DUP", "skipped": "SKIP",
+                 "error": "FEHLER", "would-push": "PLAN", "would-skip": "SKIP"}
+        for it in report.items:
+            print(f"[DATEV {marks[it.status]:6}] {it.doc_id}  {it.kind}  {it.upload_name}  {it.detail}")
+        status_counts: dict = {}
+        for it in report.items:
+            status_counts[it.status] = status_counts.get(it.status, 0) + 1
+        summary = ", ".join(f"{v} {k}" for k, v in sorted(status_counts.items()))
+        print(f"DATEV-Push: {summary or 'nichts zu übertragen (bereits übertragen: --all zum Erzwingen)'}")
+        # dry_run schreibt kein Log — den Pfad nur zeigen, wenn einer existiert/benutzt wurde.
+        if not report.dry_run:
+            print(f"Push-Log: {log_path} (append-only, dedupliziert künftige Läufe)")
+        # duplicate/skipped sind kein Fehler (Idempotenz-Signal): Exit 1 nur
+        # bei echten Übertragungsfehlern — analog zum put-Gate.
+        return report.exit_code
+
     if args.op == "query":
         entries = store.query(supplier=args.supplier, date_from=args.date_from, date_to=args.date_to)
         groups: dict[str, float] = {}
@@ -583,6 +684,24 @@ def _env_int(name: str) -> int | None:
     except ValueError:
         print(f"WARNUNG: {name}={raw!r} ist keine Zahl — Default wird verwendet.")
         return None
+
+
+def _datev_token(args) -> str | None:
+    """Bearer-Token für DATEV: --token-file hat Vorrang vor EAH_DATEV_TOKEN.
+
+    Bewusst kein --token-Flag (gleiche Regel wie das IMAP-Passwort): Token
+    erscheinen in Prozesslisten (ps). OSError beim Lesen → Meldung + None
+    (Aufrufer beendet mit Exit 2, bevor ein Netzaufruf entsteht).
+    """
+    token = (os.environ.get("EAH_DATEV_TOKEN") or "").strip()
+    if args.token_file:
+        try:
+            lines = [ln.strip() for ln in Path(args.token_file).read_text(encoding="utf-8").splitlines()]
+        except OSError as exc:
+            print(f"FEHLER: Token-Datei nicht lesbar: {exc}")
+            return None
+        token = next((ln for ln in lines if ln), "")
+    return token or None
 
 
 def _cmd_watch(args) -> int:
