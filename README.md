@@ -24,9 +24,10 @@ Rechnung.
 | **GoBD-Archiv-Store** | Content-addressed Blobs (SHA-256), append-only JSONL-Index, **Tamper-evidente Hash-Chain** (Genesis → jeder Eintrag verknüpft den vorherigen), idempotente Aufnahme |
 | **Struktur-Index** | Extraktion von BT-Kernfeldern aus UBL *und* UN/CEFACT CII (Nummer, Datum, Lieferant, Käufer, Leitweg-ID, Netto/USt/Brutto, Währung) → abfragbar & aggregierbar |
 | **Viewer** | Offizieller KoSIT XRechnung-Viewer (Apache-2.0) als eingebettete HTML-Ansicht jedes archivierten Dokuments |
-| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku/export-z7`, `license install/status/show`, `serve` |
+| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku/export-z7/export-datev`, `license install/status/show`, `serve` |
 | **Web-UI** | Stdlib-Server: Übersicht mit Suche/Datums-/Statusfiltern, Upload-Formular (XML & ZUGFeRD-PDF), Detailseiten, Empty/Error-States; optionale Bearer-Auth (`--token`/`EAH_TOKEN`), Body-Limit 25 MB, opt-in Access-Log |
 | **Z7/GDPdU-Export** | `eah … export-z7`: index.xml (dokumentierte Felder, Encoding, Trennzeichen) + rechnungen.csv + Original-XML-Belege + SHA256SUMS + chain-report |
+| **DATEV-Weiterleitung** | `eah … export-datev`: Bundle valider Belege (Original-XML + Manifest + Prüfsummen) für die Kanzlei; opt-in `--push` an DATEV accounting:documents — siehe Abschnitt „DATEV (accounting:documents)" |
 | **Webhooks** | Bei erfolgreichem Ingest (CLI `put` & `POST /api/ingest`) POST an konfigurierte Ziele — HMAC-SHA256-signiert, fail-open, Konfiguration je (Mandanten-)Root: siehe Abschnitt „Webhooks“ |
 | **E-Mail-Eingang (IMAP)** | `eah watch`: Postfach pollen, XML/PDF-Anhänge automatisch archivieren — gleiche Pipeline wie `put` (ZUGFeRD, Webhooks, Lizenz-Gate je Mandant); `\Seen` als Fortschrittszeiger, `--once` für Cron, stdlib-only |
 | **Evidence Records** | `eah archive ers`: periodische Merkle-Bäume über die Beleg-Hashes, Root per RFC-3161 zeitgestempelt — append-only Records, verkettet und mit dem Hash-Chain-Tip verankert; `verify --ers` prüft Records gegen den Live-Index (TR-ESOR-Anlehnung) |
@@ -70,6 +71,14 @@ python3 scripts/vendor_resources.py
 
 # Z7/GDPdU-Export für die Betriebsprüfung
 ./.venv/bin/eah archive --root ./archives/demo export-z7
+
+# DATEV-Weiterleitung: Bundle valider Belege (ohne Zugangsdaten)
+./.venv/bin/eah archive --root ./archives/demo export-datev
+# -> datev-export/ (belege/, manifest.csv, SHA256SUMS, chain-report.json)
+
+# Optional: an DATEV accounting:documents übertragen (Token nötig, docs/datev-export.md)
+./.venv/bin/eah archive --root ./archives/demo export-datev --push --dry-run   # Plan ohne Netz
+./.venv/bin/eah archive --root ./archives/demo export-datev --push --token-file ~/.datev-token
 
 # Tests
 ./.venv/bin/python -m pytest
@@ -141,6 +150,41 @@ Payload-Beispiel:
 Keine neuen Abhängigkeiten (stdlib `urllib`/`hmac`); nur http/https-Ziele.
 Weder Retry-Queue noch Zustellgarantie — Fachsoftware, die starke
 Zustellung braucht, soll pollen (`GET /api/entries`) statt zu lauschen.
+
+### DATEV (accounting:documents)
+
+Validierte Belege an die Kanzlei weiterleiten — offline oder direkt in den
+Belege-online-Posteingang (DATEV Unternehmen online). Details: `docs/datev-export.md`.
+
+```bash
+# 1) Bundle valider Belege (keine Zugangsdaten nötig)
+./.venv/bin/eah archive --root ./archives/demo export-datev
+# -> datev-export/: belege/<sha256>.xml, manifest.csv, SHA256SUMS, chain-report.json
+
+# 2) Optional: live an accounting:documents übertragen
+./.venv/bin/eah archive --root ./archives/demo export-datev --push --dry-run  # Plan ohne Netz
+./.venv/bin/eah archive --root ./archives/demo export-datev --push --token-file ~/.datev-token
+```
+
+- **Nur valide Belege**: `valid=True` ist die Schwelle für Export und Push.
+- **Konfiguration** je (Mandanten-)Root in `datev.json` (Flags haben Vorrang):
+  `client_id` (`<BeraterNr>-<MandantNr>`), `document_types` (Zuordnung
+  `Invoice`/`CreditNote`/`CII-Invoice` → DATEV-Belegtyp) oder
+  `default_document_type`, optional `category`/`folder`/`register`/`note_prefix`.
+- **Token nie argv**: `--token-file` (erste nicht-leere Zeile, hat Vorrang)
+  oder `EAH_DATEV_TOKEN` — bewusst kein `--token`-Flag (Prozesslisten).
+- **Upload-Namen = SHA-256**: DATEVs Duplikatprüfung (#DCO01253, gleicher Name +
+  Belegtyp) bedeutet damit exakt „bytengleiche Datei bereits übertragen" und
+  wird als `duplicate` gemeldet, nicht als Fehler — der nächste Lauf skippt
+  Bekanntes gemäß `datev-push-log.jsonl` (append-only, ohne Zugangsdaten);
+  `--all` überträgt erneut.
+- **Exit-Codes**: `0` = übertragen/duplikat/übersprungen, `1` = mindestens ein
+  echter Übertragungsfehler, `2` = Konfigurationslücke (vor dem ersten
+  Netzaufruf — kein Teil-Push unter falschem Belegtyp). `--dry-run` zeigt den
+  Plan (`PLAN`/`SKIP`) ohne Netz und ohne Log.
+- Dateigrößenlimit 20 MB je Datei; kein OAuth-Ablauf in eah — der
+  Authorization-Code-Flow (DATEVIdent) läuft beim Steuerberater/DATEV, das
+  resultierende Access-Token wird hier nur verwendet (siehe `docs/datev-export.md`).
 
 ### Web-UI-Server absichern (optional)
 

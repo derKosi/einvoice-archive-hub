@@ -59,6 +59,9 @@ bauen würde — und die Erste Betriebsprüfung ist dann ein Export-Klick, kein 
 - **Peppol-Access-Point / Leitweg-Routing** — commodity, Fremd-Anbieter.
 - **DATEV-Kanzlei-Export** — möglich via accounting:documents-API, aber das ist eine
   Partner-Entscheidung (DATEV-Marktplatz), kein Bestandteil von v0.3.
+  (Stand heute: generischer Weiterleitungspfad existiert — `eah … export-datev`
+  als Bundle und opt-in `--push` mit Bearer-Token, `docs/datev-export.md`;
+  Marktplatz-/Partner-Anbindung bleibt separates Thema.)
 - **eIDAS-qualifizierte Zeitstempel / TR-ESOR** — Architektur vorbereitet (TSA-URL
   konfigurierbar, Token-Ablage vorhanden), Ausbau bei Kundennachfrage.
 

@@ -24,7 +24,7 @@
 - [x] Webhooks für Fachsoftware (JTL/Handwerk/awork-Klasse) — `webhooks.json` je (Mandanten-)Root, HMAC-SHA256-signiert (`X-EAH-Signature`), fail-open mit sichtbarem Status (CLI/`webhooks`-API-Feld), Idempotenz (Dedup löst kein Event aus)
 - [x] Mehrmandantenfähigkeit (Archiv-Roots je Mandant: `--tenant NAME` / `EAH_TENANT` → isoliertes Archiv unter `<root>/tenants/<NAME>`)
 - [x] Eingangsordner/E-Mail-Watchers (IMAP) als Ingest-Quellen (`eah watch`: Polling statt IDLE, `\Seen` als Fortschrittszeiger, XML/PDF-Anhänge durch dieselbe Pipeline wie `put`, `--once` cron-tauglich mit Alert-Exit-Code, stdlib-only)
-- [ ] DATEV accounting:documents-Weiterleitung valider Belege
+- [x] DATEV accounting:documents-Weiterleitung valider Belege (`eah … export-datev`: Bundle `datev-export/` mit Original-XML/manifest.csv/SHA256SUMS/chain-report — ohne Zugangsdaten; opt-in `--push` an accounting:documents mit Bearer-Token via `--token-file`/`EAH_DATEV_TOKEN` (nie argv), append-only `datev-push-log.jsonl` als Idempotenzbasis, #DCO01253 = duplicate statt Fehler (SHA-256-Upload-Namen), Preflight vor dem ersten Netzaufruf, stdlib-only; siehe docs/datev-export.md)
 
 ## v0.4 — Härtung & Ingest-Robustheit (done)
 - [x] PDF-Retention über alle Ingest-Pfade (CLI + Web-API) inkl. `verify --deep`

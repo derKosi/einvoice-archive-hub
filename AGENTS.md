@@ -15,7 +15,8 @@ Z7/GDPdU-Export, Benchmark, Lizenzprüfung (On-Prem) + Docker-Compose-Paket.
 ## Struktur
 
 - `src/einvoice_archive_hub/` — Kern: `engine.py` (Validierung), `gobd.py` (Store),
-  `timestamping.py` (TSA/OCSP/CRL), `indexer.py`, `z7export.py`, `zugferd.py`,
+  `timestamping.py` (TSA/OCSP/CRL), `indexer.py`, `z7export.py`, `datevexport.py`
+  (DATEV accounting:documents-Weiterleitung, `docs/datev-export.md`), `zugferd.py`,
   `webhooks.py`, `verfahrensdoku.py`, `webui.py`, `cli.py`, `client.py` (SDK), `benchmark.py`,
   `licensing.py` (Ed25519-Lizenzprüfung, nicht-brickend), `imapwatch.py`
   (E-Mail-Ingest: Polling, `\Seen` als Fortschrittszeiger, fail-open),
@@ -46,7 +47,8 @@ python3 scripts/vendor_resources.py          # einmalig, vor ersten Tests
 ```
 
 Python ≥ 3.9 (`pyproject.toml`). CLI-Beispiele siehe README-Quickstart
-(`eah validate / archive put / query / verify / audit / vdoku / export-z7 / serve`).
+(`eah validate / archive put / query / verify / audit / vdoku / export-z7 /
+export-datev / serve`).
 
 ## Kritische Regeln
 
@@ -75,5 +77,14 @@ Python ≥ 3.9 (`pyproject.toml`). CLI-Beispiele siehe README-Quickstart
   NEUANLAGE von Mandanten, Bestandsmandanten bleiben immer nutzbar.
   Privater Signing-Key (`~/.eah-licenses/`) und Kunden-Lizenzdateien nie
   committen (`.gitignore` deckt `*.pem`/`license/`/`.env` ab).
+- **DATEV-Weiterleitung** (`datevexport.py`, `docs/datev-export.md`): strikt
+  valid-only (nur `valid=True` wird exportiert/übertragen). Upload-Namen sind
+  SHA-256-basiert — DATEV #DCO01253 ist damit ein Idempotenz-Signal
+  (Status `duplicate`), niemals in einen Fehler "verbessern". Push-Ergebnisse
+  stehen AUSSCHLIESSLICH im append-only `datev-push-log.jsonl` (niemals Token
+  hinein; niemals in `entry.business` zurückschreiben — `business` ist Teil
+  des Entry-Hash, jede Nachbearbeitung bricht `verify` rückwirkend fürs ganze
+  Archiv). Token nur via `--token-file`/`EAH_DATEV_TOKEN` (nie argv, nie
+  Repo/`datev.json`). Preflight (Exit 2) läuft vor dem ersten Netzaufruf.
 - Keine neuen Third-Party-Dependencies ohne Absprache (Webhooks/Benchmark
   laufen bewusst stdlib-only).
