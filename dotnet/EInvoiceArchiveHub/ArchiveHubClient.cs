@@ -43,8 +43,10 @@ public sealed record Entry(
 /// <summary>Fehler der Archive-API (HTTP-Status + Servermeldung).</summary>
 public sealed class ArchiveApiException : Exception
 {
+    /// <summary>HTTP-Statuscode der fehlgeschlagenen Antwort.</summary>
     public int StatusCode { get; }
 
+    /// <summary>Erzeugt die Ausnahme aus HTTP-Status und Servermeldung.</summary>
     public ArchiveApiException(int statusCode, string message) : base($"HTTP {statusCode}: {message}")
         => StatusCode = statusCode;
 }
@@ -231,6 +233,7 @@ public sealed class ArchiveHubClient : IDisposable
             root.TryGetProperty("business", out var business) ? business.Clone() : default);
     }
 
+    /// <summary>Gibt den zugrunde liegenden HttpClient frei, sofern im Besitz.</summary>
     public void Dispose()
     {
         if (_ownsHttp) _http.Dispose();
