@@ -30,7 +30,7 @@ Rechnung.
 | **DATEV-Weiterleitung** | `eah … export-datev`: Bundle valider Belege (Original-XML + Manifest + Prüfsummen) für die Kanzlei; opt-in `--push` an DATEV accounting:documents — siehe Abschnitt „DATEV (accounting:documents)" |
 | **Webhooks** | Bei erfolgreichem Ingest (CLI `put` & `POST /api/ingest`) POST an konfigurierte Ziele — HMAC-SHA256-signiert, fail-open, Konfiguration je (Mandanten-)Root: siehe Abschnitt „Webhooks“ |
 | **E-Mail-Eingang (IMAP)** | `eah watch`: Postfach pollen, XML/PDF-Anhänge automatisch archivieren — gleiche Pipeline wie `put` (ZUGFeRD, Webhooks, Lizenz-Gate je Mandant); `\Seen` als Fortschrittszeiger, `--once` für Cron, stdlib-only |
-| **Evidence Records** | `eah archive ers`: periodische Merkle-Bäume über die Beleg-Hashes, Root per RFC-3161 zeitgestempelt — append-only Records, verkettet und mit dem Hash-Chain-Tip verankert; `verify --ers` prüft Records gegen den Live-Index (TR-ESOR-Anlehnung) |
+| **Evidence Records** | `eah archive ers`: periodische Merkle-Bäume über die Beleg-Hashes, Root ‖ Vorgänger-Record per RFC-3161 zeitgestempelt — append-only Records, verkettet und mit dem Hash-Chain-Tip verankert; `verify --ers` prüft Records gegen den Live-Index, `--expect-head` gegen Löschen (Tail-Deletion) — siehe Abschnitt „Evidence Records: Head extern ablegen" |
 | **OpenAPI-Spec + SDK** | `openapi.json` (3.1) + `client.py`: Zero-Dependency-Python-Client (ingest/entries/download) |
 | **Lizenzierung** | On-Prem-Lizenzschlüssel: Ed25519-signierte Lizenzdatei, offline prüfbar (kein Telefon-Home); ohne Lizenz Evaluationsmodus (volle Funktion, 1 Mandant); bewusst nicht-brickend — siehe `docs/licensing.md` |
 | **Docker** | On-Prem-Image (python:3.12-slim) + **Docker Compose-Paket** (`.env.example`), Volume für Archiv, Healthcheck — siehe `docs/deploy-docker.md` |
@@ -208,6 +208,32 @@ Ohne weitere Konfiguration verhält sich der Server exakt wie bisher
   (Content-Length wird früh geprüft, das Lesen zusätzlich gekappt) → 413.
 - **Access-Log-Felder**: `ts` (ISO-8601 UTC), `method`, `path`, `status`,
   `bytes_out`, `remote`, `auth`. Schreibfehler im Log stoppen den Server nicht.
+
+### Evidence Records: Head extern ablegen
+
+Evidence Records belegen den Archivstand periodisch kryptografisch — aber die
+interne Record-Kette allein kann das **Löschen des jüngsten Records** nicht
+sehen (alle verbleibenden bleiben untereinander konsistent). Deshalb wird der
+**ERS-Head** (SHA-256 des jüngsten Records) bei jedem `ers`- und
+`verify --ers`-Lauf ausgegeben und muss **extern** abgelegt werden
+(Tresor/Druck/Anlage zur Verfahrensdokumentation — steht auch in der
+Verfahrensdoku und im Z7-`chain-report.json`):
+
+```bash
+./.venv/bin/eah archive --root ./archives/demo ers
+# -> … ERS-Head: <64 Hexzeichen> — extern ablegen (Tresor/Druck/Anlage zur VDoku)
+
+# Gegen späteres Löschen/Ergänzen prüfen (Head aus dem Tresor):
+./.venv/bin/eah archive --root ./archives/demo verify --ers --expect-head <ERS-Head>
+# Abweichung → Exit 1; Leer-Head (keine Records) = 64×'0'
+```
+
+Zweck: **Tail-Deletion-Erkennung** — `--expect-head` vergleicht den externen
+Vergleichswert mit dem Live-Stand (Exit 1 bei Abweichung). Zusätzlich imprinieren
+neue Records den TSA-Imprint über `Root ‖ Vorgänger-Record` (imprint_version 2):
+jeder Folgerecord ist damit token-evident an seinen Vorgänger gebunden; Bestands-
+Records (Imprint nur Root) verifizieren weiter („legacy-imprint"). Korrupte
+Alt-Records werden als Lücke behandelt und ausgewiesen — niemals still mitgezählt.
 
 ## E-Mail-Eingang als Ingest-Quelle (IMAP)
 

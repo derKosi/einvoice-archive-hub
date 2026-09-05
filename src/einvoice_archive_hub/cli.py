@@ -110,7 +110,17 @@ def _add_archive(p):
         help="Zusätzlich alle Evidence Records prüfen (TR-ESOR-Anlehnung): "
              "Record-Kette, Positionen gegen Live-Index, Merkle-Root und "
              "TSA-Token (Imprint + CMS; Kette/Widerruf via --tsa-trust-roots/"
-             "--tsa-revocation). Fehlgeschlagene Records → Exit 1.",
+             "--tsa-revocation). Fehlgeschlagene Records → Exit 1. Am Ende "
+             "wird immer der aktuelle ERS-Head-Hash ausgegeben (extern "
+             "ablegen, siehe --expect-head).",
+    )
+    verify.add_argument(
+        "--expect-head", default=None, metavar="SHA256",
+        help="Extern abgelegten ERS-Head-Hash (SHA-256 des jüngsten Evidence-"
+             "Records) gegen den Live-Stand vergleichen: Abweichung → Exit 1 "
+             "(Records wurden gelöscht oder ergänzt — die interne Kette allein "
+             "kann das Löschen des jüngsten Records nicht sehen). Der Leer-Head "
+             "(keine Records) ist 64×'0'. Ungültiges Format → Exit 2.",
     )
 
     ers = sub.add_parser(
@@ -323,23 +333,79 @@ def _verify_ers_cmd(store, args) -> int:
     Gleiches Ergebnismodell wie die TSA-Prüfung: failed wird laut
     ausgewiesen, niemals still übergangen; ohne Trust-Anker bleibt die
     Kettenebene 'unbekannt' (wie bei --tsa).
-    """
-    from .evidencerecords import verify_evidence_records
 
-    results = verify_evidence_records(
+    Head-Externalisierung (M-A): Am Ende wird IMMER der aktuelle ERS-Head-
+    Hash ausgegeben (SHA-256 des jüngsten Records; Leer-Head 64×'0' bei
+    keinen Records) — der Betreiber legt ihn extern ab. --expect-head
+    vergleicht den externen Wert: Abweichung → Exit 1, unlesbares Format
+    → Exit 2.
+    """
+    from .evidencerecords import EMPTY_ERS_HEAD, verify_evidence_records
+
+    expect: str | None = None
+    raw = getattr(args, "expect_head", None)
+    if raw is not None:
+        candidate = raw.strip().lower()
+        if len(candidate) != 64 or any(c not in "0123456789abcdef" for c in candidate):
+            print(
+                "FEHLER: --expect-head erwartet einen SHA-256-Hexwert (64 Zeichen); "
+                f"der Leer-Head (keine Records) ist {EMPTY_ERS_HEAD}."
+            )
+            return 2
+        expect = candidate
+
+    report = verify_evidence_records(
         store,
         trust_roots=_tsa_trust_roots_from(args),
         check_revocation=bool(args.tsa_revocation or _env_flag("EAH_TSA_CHECK_REVOCATION")),
     )
-    if not results:
+
+    rc = 0
+    if not report.results:
         print("ERS: keine Evidence Records im Archiv")
-        return 0
-    for v in results:
-        mark = "OK" if v.ok else "FEHLER"
-        print(f"[ERS {mark:6}] {Path(v.record).name}  ({v.detail.get('tsa', '') if not v.errors else '; '.join(v.errors[:2])})")
-    failed = sum(1 for v in results if not v.ok)
-    print(f"ERS-Quote: {len(results) - failed}/{len(results)} OK, {failed} fehlgeschlagen")
-    return 1 if failed else 0
+    else:
+        for v in report.results:
+            mark = "OK" if v.ok else "FEHLER"
+            if v.ok:
+                tsa_info = v.detail.get("tsa")
+                tsa_txt = (
+                    "TSA OK" if isinstance(tsa_info, dict) and tsa_info.get("signature_ok") is True
+                    else "TSA unbekannt"
+                )
+                print(f"[ERS {mark:6}] {Path(v.record).name}  ({v.detail.get('imprint')}, {tsa_txt})")
+            else:
+                print(f"[ERS {mark:6}] {Path(v.record).name}  ({'; '.join(v.errors[:2])})")
+        failed = sum(1 for v in report.results if not v.ok)
+        print(f"ERS-Quote: {len(report.results) - failed}/{len(report.results)} OK, {failed} fehlgeschlagen")
+        if report.unreadable:
+            print(
+                f"ERS-Records: {report.readable} lesbar, {report.unreadable} unlesbar übersprungen "
+                "(in der Quote als FEHLER ausgewiesen; Cover gelten als Lücke — der nächste "
+                "'eah archive ers'-Lauf deckt die Lücke)"
+            )
+        rc = 1 if failed else 0
+
+    head = report.head_sha256 or EMPTY_ERS_HEAD
+    head_kind = (
+        "Leer-Head: keine Records" if report.head_sha256 is None
+        else "SHA-256 des jüngsten Records"
+    )
+    print(f"ERS-Head: {head}  ({head_kind})")
+    print(
+        "  → Head-Hash extern ablegen (Tresor/Druck/Anlage zur Verfahrensdokumentation); "
+        "gegen Löschen von Records prüfen mit: eah archive verify --ers --expect-head <ERS-Head>"
+    )
+    if expect is not None:
+        if head != expect:
+            print(
+                f"FEHLER: ERS-Head stimmt NICHT mit --expect-head überein: "
+                f"erwartet {expect}, live {head} — Records wurden nach Legung des "
+                "Vergleichswerts gelöscht oder ergänzt."
+            )
+            rc = 1
+        else:
+            print("ERS-Head stimmt mit --expect-head überein.")
+    return rc
 
 
 def _cmd_archive(args) -> int:
@@ -446,23 +512,33 @@ def _cmd_archive(args) -> int:
         return rc
 
     if args.op == "ers":
-        from .evidencerecords import build_evidence_record
+        from .evidencerecords import EMPTY_ERS_HEAD, build_evidence_record, ers_record_summary
         from .timestamping import DEFAULT_TSA_URL
 
         ers_res = build_evidence_record(store, tsa_url=args.tsa_url or DEFAULT_TSA_URL, full=args.full)
         if ers_res.status == "empty":
             print("ERS: Archiv ist leer — nichts zu belegen.")
             return 0
-        if ers_res.status == "nothing_new":
-            print("ERS: keine neuen Einträge seit dem letzten Record (inkrementell; --full für alles).")
-            return 0
-        if not ers_res.ok:
+        if ers_res.status not in ("ok", "nothing_new"):
             print(f"ERS FEHLER: {ers_res.error}")
             return 1
-        start, end = ers_res.covers or (0, 0)
+        if ers_res.status == "nothing_new":
+            print("ERS: keine neuen Einträge seit dem letzten Record (inkrementell; --full für alles).")
+        else:
+            start, end = ers_res.covers or (0, 0)
+            print(
+                f"ERS Record geschrieben: {ers_res.record_path} "
+                f"(Einträge {start}–{end}, Root {(ers_res.merkle_root or '?')[:16]}…, TSA {ers_res.tsa_status})"
+            )
+            if ers_res.note:
+                print(f"ERS-Hinweis: {ers_res.note}")
+        # Head-Externalisierung: der neue Head gehört sofort extern abgelegt
+        # (Tresor/Druck/Anlage zur VDoku) — nur gegen diesen Vergleichswert
+        # erkennt verify --expect-head später das Löschen des Records.
+        head = ers_record_summary(store)["head_sha256"] or EMPTY_ERS_HEAD
         print(
-            f"ERS Record geschrieben: {ers_res.record_path} "
-            f"(Einträge {start}–{end}, Root {(ers_res.merkle_root or '?')[:16]}…, TSA {ers_res.tsa_status})"
+            f"ERS-Head: {head} — extern ablegen (Tresor/Druck/Anlage zur VDoku); "
+            "Prüfung gegen Löschen: eah archive verify --ers --expect-head <ERS-Head>"
         )
         return 0
 

@@ -123,6 +123,11 @@ def export_z7(store, out_dir: str | Path | None = None) -> Path:
     )
 
     # ---------- chain-report ----------
+    # ERS-Head (M-A): SHA-256 des jüngsten Evidence-Records als externer
+    # Vergleichswert (verify --ers --expect-head); None/lesbar/unlesbar je Stand.
+    from .evidencerecords import ers_record_summary
+
+    ers = ers_record_summary(store)
     (out / "chain-report.json").write_text(
         json.dumps(
             {
@@ -131,6 +136,10 @@ def export_z7(store, out_dir: str | Path | None = None) -> Path:
                 "chain_error": err,
                 "entry_count": len(entries),
                 "belege_count": len(sums),
+                "ers_head_sha256": ers["head_sha256"],
+                "ers_record_count": ers["record_count"],
+                "ers_records_readable": ers["readable"],
+                "ers_records_unreadable": ers["unreadable"],
             },
             ensure_ascii=False,
             indent=2,

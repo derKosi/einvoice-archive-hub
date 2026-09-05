@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__, resources
+from .evidencerecords import EMPTY_ERS_HEAD, ers_record_summary
 
 
 def _scan_third_party() -> list[dict]:
@@ -126,8 +127,49 @@ def generate_verfahrensdoku(
         "- Tiefeprüfung der Zeitstempel (Imprint, CMS, Kette, Widerruf) erfolgt bei "
         "`eah archive verify --tsa [--tsa-trust-roots …] [--tsa-revocation]` — nicht bei der "
         "Aufnahme; die Ergebnisse fließen nicht in den append-only Index ein",
+    ]
+
+    # Evidence Records (M-A): Head-Externalisierung — der Head-Hash gehört
+    # in die VDoku UND ins externe Tresor-/Druck-Exemplar (Prozedur unten).
+    ers = ers_record_summary(store)
+    if ers["record_count"]:
+        ers_records_line = (
+            f"- Records in `evidencerecords/`: {ers['readable']} lesbar"
+            + (
+                f", {ers['unreadable']} unlesbar/korrupt (Cover gelten als Lücke — "
+                "der nächste Record deckt die Lücke)"
+                if ers["unreadable"]
+                else ""
+            )
+        )
+        ers_head_line = f"- Aktueller ERS-Head (SHA-256 des jüngsten Records): `{ers['head_sha256']}`"
+    else:
+        ers_records_line = "- Noch keine Evidence Records; Erzeugung: `eah archive ers` (inkrementell, --full für alles)"
+        ers_head_line = f"- Aktueller ERS-Head: Leer-Head `{EMPTY_ERS_HEAD}` (keine Records)"
+
+    lines += [
         "",
-        "## 4. Verwendete Referenz-Ressourcen",
+        "## 4. Evidence Records (TR-ESOR-Anlehnung)",
+        "",
+        ers_records_line,
+        ers_head_line,
+        "- Verfahren: periodischer Merkle-Baum über die Beleg-Hashes, Root per RFC-3161 "
+        "zeitgestempelt; Records sind verkettet (prev_ers_sha256) und verankern den "
+        "Hash-Chain-Tip der GoBD-Chain.",
+        "- Imprint: neue Records stempeln `sha256(Merkle-Root ‖ Vorgänger-Record-Hash)` "
+        "(imprint_version 2) — Löschen eines Records bricht die token-evidente Bindung "
+        "für alle Folgerecords; ältere Records (Imprint nur über den Root) verifizieren "
+        "weiter und werden als 'legacy-imprint' gekennzeichnet.",
+        "- **Prozedur (Head-Externalisierung)**: den ERS-Head-Hash nach jedem "
+        "`eah archive ers`-Lauf extern ablegen (Tresor/Druck/Anlage dieser "
+        "Verfahrensdokumentation). `eah archive verify --ers --expect-head <ERS-Head>` "
+        "erkennt gegen diesen Vergleichswert das nachträgliche Löschen ganzer Records "
+        "(Tail-Deletion), das die interne Record-Kette allein nicht offenlegen kann.",
+    ]
+
+    lines += [
+        "",
+        "## 5. Verwendete Referenz-Ressourcen",
         "",
         f"Validierungsszenarien: {scenarios or '(Engine nicht angegeben)'}",
         "",
@@ -141,18 +183,18 @@ def generate_verfahrensdoku(
 
     lines += [
         "",
-        "## 5. Aufbewahrungsdaten",
+        "## 6. Aufbewahrungsdaten",
         "",
         f"- Zeitraum der Belege: {date_range}",
         f"- Anzahl Dokumente: {len(entries)}",
         "- Archiv-Verzeichnisse: `blobs/` (Original-XML), `views/` (HTML-Ansichten), `index.jsonl`",
         "",
-        "## 6. Zugriffe und Rollen",
+        "## 7. Zugriffe und Rollen",
         "",
         "- CLI/Web-Zugriff folgt dem Dateisystem-Berechtigungskonzept des Betriebs;",
         "  das Verfahren definiert keine eigenen Rollen (v0.2: Mandanten-/Rollentrennung).",
         "",
-        "## 7. Ausnahmen und Bekannte Grenzen",
+        "## 8. Ausnahmen und Bekannte Grenzen",
         "",
         "- Keine qualifizierten Zeitstempel (eIDAS) und keine TR-ESOR-Einbettung (Roadmap)",
         "- TSA-Tiefeprüfung (Zertifikatskette, CRL/OCSP) nur opt-in mit konfigurierten "
