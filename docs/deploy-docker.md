@@ -51,6 +51,23 @@ Webhooks: Ziele je (Mandanten-)Archiv in `<root>/webhooks.json` konfigurieren
 (siehe README-Abschnitt „Webhooks"); die Datei liegt auf dem Volume und wird
 je Versand frisch gelesen — kein Neustart nötig.
 
+## Volume-Berechtigungen (non-root)
+
+Der Container läuft als unprivilegierter User `eah` (UID/GID 1000). Das Image
+bereitet `/data/archive` mit passender Ownership vor — Named/Anonymous-Volumes
+erben diese bei der Erstanlage. Bei **Bind-Mounts** gilt dagegen die Ownership
+des Host-Verzeichnisses; bei Bedarf vor dem Start anpassen:
+
+```bash
+sudo chown -R 1000:1000 "$HOME/eah-archive"
+# oder dem Prozess die Host-UID geben:
+docker run --user "$(id -u):$(id -g)" …
+```
+
+Unter Docker Desktop (macOS/Windows) entfällt das (File-Sharing mappet die
+Rechte). Die Lizenzdatei (Compose: `:ro`-Mount nach `/data/license`) wird nur
+gelesen und muss für UID 1000 lesbar sein — Standard bei `cp`/`chmod 644`.
+
 ## Betriebshinweise (GoBD-Bezug)
 
 - Das Volume ist der einzige schreibbare Pfad — Blobs/Indizes außerhalb nicht anfassen (append-only)

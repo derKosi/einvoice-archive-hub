@@ -20,7 +20,7 @@
 - [x] Z7/GDPdU-Export (`eah … export-z7`: index.xml + CSV + Belege + SHA256SUMS)
 - [x] OpenAPI-Spec (3.1) + Zero-Dependency-Python-SDK (`client.py`)
 - [x] Docker/On-Prem-Paket (`Dockerfile`, `docs/deploy-docker.md`)
-- [x] Bulk-Benchmark: 1.354 Belege/min bei voller Pipeline (`docs/benchmark-results.md`)
+- [x] Bulk-Benchmark: ~6.800–7.200 Belege/min bei voller Pipeline (nach SaxonC-Pooling, Stand 2026-09-01; `docs/benchmark-results.md`)
 - [x] Webhooks für Fachsoftware (JTL/Handwerk/awork-Klasse) — `webhooks.json` je (Mandanten-)Root, HMAC-SHA256-signiert (`X-EAH-Signature`), fail-open mit sichtbarem Status (CLI/`webhooks`-API-Feld), Idempotenz (Dedup löst kein Event aus)
 - [x] Mehrmandantenfähigkeit (Archiv-Roots je Mandant: `--tenant NAME` / `EAH_TENANT` → isoliertes Archiv unter `<root>/tenants/<NAME>`)
 - [x] Eingangsordner/E-Mail-Watchers (IMAP) als Ingest-Quellen (`eah watch`: Polling statt IDLE, `\Seen` als Fortschrittszeiger, XML/PDF-Anhänge durch dieselbe Pipeline wie `put`, `--once` cron-tauglich mit Alert-Exit-Code, stdlib-only)

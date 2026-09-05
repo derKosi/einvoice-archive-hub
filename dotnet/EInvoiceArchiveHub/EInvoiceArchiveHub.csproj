@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
 
     <PackageId>EInvoiceArchiveHub</PackageId>
-    <Version>0.4.0</Version>
+    <Version>0.5.0</Version>
     <Authors>derKosi</Authors>
     <Description>XML-natives E-Rechnungsarchiv: .NET-Client für die einvoice-archive-hub API (XRechnung 3.0.2 / EN16931 / ZUGFeRD) — validate-only, Ingest, Strukturdaten-Abfrage, KoSIT-Viewer-URLs.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -19,10 +19,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="EInvoiceArchiveHub.Tests" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="System.Net.Http.Json" Version="8.0.1" />
   </ItemGroup>
 
 </Project>

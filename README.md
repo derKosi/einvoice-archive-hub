@@ -34,12 +34,14 @@ Rechnung.
 | **OpenAPI-Spec + SDK** | `openapi.json` (3.1) + `client.py`: Zero-Dependency-Python-Client (ingest/entries/download) |
 | **Lizenzierung** | On-Prem-Lizenzschlüssel: Ed25519-signierte Lizenzdatei, offline prüfbar (kein Telefon-Home); ohne Lizenz Evaluationsmodus (volle Funktion, 1 Mandant); bewusst nicht-brickend — siehe `docs/licensing.md` |
 | **Docker** | On-Prem-Image (python:3.12-slim) + **Docker Compose-Paket** (`.env.example`), Volume für Archiv, Healthcheck — siehe `docs/deploy-docker.md` |
-| **Benchmark** | `python -m einvoice_archive_hub.benchmark` — gemessen: 1.354 Belege/min bei voller Pipeline (Ergebnisse in `docs/benchmark-results.md`) |
+| **Benchmark** | `python -m einvoice_archive_hub.benchmark` — gemessen: ~6.800–7.200 Belege/min (Stand 2026-09-01) bei voller Pipeline (Ergebnisse in `docs/benchmark-results.md`) |
 
 ## Quickstart
 
 ```bash
 python3 -m venv .venv && ./.venv/bin/pip install -e '.[dev]'
+# Contributors alternativ mit Lockfile (reproduzierbare Pins, Runtime + dev):
+# python3 -m venv .venv && ./.venv/bin/pip install -r requirements-dev-lock.txt -e . --no-deps
 
 # Referenz-Ressourcen vendor'n (einmalig; Quellen siehe NOTICE.md)
 python3 scripts/vendor_resources.py

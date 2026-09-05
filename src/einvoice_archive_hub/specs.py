@@ -27,7 +27,6 @@ class Scenario:
     name: str
     root_ns: str
     spec_ids: tuple[str, ...]
-    spec_xpath: str  # XPath-Ausdruck, der die Spec-ID extrahiert (Relativ zum Root)
     xsd: str  # Pfad relativ zu third_party/koosit-validator-config/
     schematrons: list[str] = field(default_factory=list)
 
@@ -50,7 +49,6 @@ SCENARIOS: list[Scenario] = [
         name="XRechnung 3.0.2 (UBL Invoice)",
         root_ns=UBL_NS_INV,
         spec_ids=(XR_ID, XR_EXT_ID, XR_CVD_ID),
-        spec_xpath="/ubl-inv:Invoice/cbc:CustomizationID/text()",
         xsd=str(TP / "resources/ubl/2.1/xsd/maindoc/UBL-Invoice-2.1.xsd"),
         schematrons=[
             str(TP / "resources/ubl/2.1/xsl/EN16931-UBL-validation.xsl"),
@@ -61,7 +59,6 @@ SCENARIOS: list[Scenario] = [
         name="XRechnung 3.0.2 (UBL CreditNote)",
         root_ns=UBL_NS_CN,
         spec_ids=(XR_ID, XR_EXT_ID, XR_CVD_ID),
-        spec_xpath="/ubl-cn:CreditNote/cbc:CustomizationID/text()",
         xsd=str(TP / "resources/ubl/2.1/xsd/maindoc/UBL-CreditNote-2.1.xsd"),
         schematrons=[
             str(TP / "resources/ubl/2.1/xsl/EN16931-UBL-validation.xsl"),
@@ -72,10 +69,6 @@ SCENARIOS: list[Scenario] = [
         name="XRechnung 3.0.2 (UN/CEFACT CII)",
         root_ns=RSM_NS,
         spec_ids=(XR_ID, XR_EXT_ID, XR_CVD_ID),
-        spec_xpath=(
-            "/rsm:CrossIndustryInvoice/rsm:ExchangedDocumentContext/"
-            "ram:GuidelineSpecifiedDocumentContextParameter/ram:ID/text()"
-        ),
         xsd=str(TP / "resources/cii/16b/xsd/CrossIndustryInvoice_100pD16B.xsd"),
         schematrons=[
             str(TP / "resources/cii/16b/xsl/EN16931-CII-validation.xsl"),
@@ -86,7 +79,6 @@ SCENARIOS: list[Scenario] = [
         name="EN16931 (UBL Invoice)",
         root_ns=UBL_NS_INV,
         spec_ids=(EN16931_ID,),
-        spec_xpath="/ubl-inv:Invoice/cbc:CustomizationID/text()",
         xsd=str(TP / "resources/ubl/2.1/xsd/maindoc/UBL-Invoice-2.1.xsd"),
         schematrons=[str(TP / "resources/ubl/2.1/xsl/EN16931-UBL-validation.xsl")],
     ),
@@ -94,7 +86,6 @@ SCENARIOS: list[Scenario] = [
         name="EN16931 (UBL CreditNote)",
         root_ns=UBL_NS_CN,
         spec_ids=(EN16931_ID,),
-        spec_xpath="/ubl-cn:CreditNote/cbc:CustomizationID/text()",
         xsd=str(TP / "resources/ubl/2.1/xsd/maindoc/UBL-CreditNote-2.1.xsd"),
         schematrons=[str(TP / "resources/ubl/2.1/xsl/EN16931-UBL-validation.xsl")],
     ),
@@ -102,10 +93,6 @@ SCENARIOS: list[Scenario] = [
         name="EN16931 (UN/CEFACT CII)",
         root_ns=RSM_NS,
         spec_ids=(EN16931_ID,),
-        spec_xpath=(
-            "/rsm:CrossIndustryInvoice/rsm:ExchangedDocumentContext/"
-            "ram:GuidelineSpecifiedDocumentContextParameter/ram:ID/text()"
-        ),
         xsd=str(TP / "resources/cii/16b/xsd/CrossIndustryInvoice_100pD16B.xsd"),
         schematrons=[str(TP / "resources/cii/16b/xsl/EN16931-CII-validation.xsl")],
     ),

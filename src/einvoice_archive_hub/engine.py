@@ -56,8 +56,8 @@ class ValidationEngine:
         # Ressourcen eine klare FileNotFoundError inkl. Pfadliste; bei
         # explizit übergebenem base_dir bleibt das Verhalten wie bisher.
         self.base_dir = Path(base_dir) if base_dir else resources.find_third_party().parent
-        self.tp = self.base_dir / "third_party" / "koosit-validator-config"
-        if not self.tp.exists():
+        tp = self.base_dir / "third_party" / "koosit-validator-config"
+        if not tp.exists():
             raise FileNotFoundError(
                 f"third_party/koosit-validator-config fehlt unter {self.base_dir}. "
                 "Bitte vendor-Skript ausführen: python scripts/vendor_resources.py "
@@ -71,7 +71,7 @@ class ValidationEngine:
 
     def _xsd(self, rel_path: str) -> etree.XMLSchema:
         if rel_path not in self._xsd_cache:
-            doc = etree.parse(str(self.tp.parent / ".." / rel_path) if False else str(self.base_dir / rel_path))
+            doc = etree.parse(str(self.base_dir / rel_path))
             self._xsd_cache[rel_path] = etree.XMLSchema(doc)
         return self._xsd_cache[rel_path]
 
