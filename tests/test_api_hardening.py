@@ -260,6 +260,39 @@ def test_access_log_written_to_store_root(server_factory):
     assert lines2[:2] == lines
 
 
+def test_access_log_excludes_healthz_probes(server_factory):
+    """GET /healthz (Liveness-Probe) erzeugt KEINE Log-Zeile — Healthchecks
+    pollen im Sekundentakt und würden das Log fluten. Alle Abweichungen
+    (POST /healthz, GET /healthz/) und normale Requests bleiben geloggt."""
+    _, port, root = server_factory(access_log=True)
+
+    # Probe: 200, aber keine Zeile
+    status, _, _ = _request(port, "/healthz")
+    assert status == 200
+    assert not (root / "access-log.jsonl").exists()
+
+    # Verb-Abweichung: POST /healthz (ohne Token/Endpoint → 404) bleibt geloggt
+    status, _, _ = _request(port, "/healthz", "POST", b"")
+    assert status == 404
+
+    # Trailing-Slash: GET /healthz/ ist keine Probe (404) und bleibt geloggt
+    status, _, _ = _request(port, "/healthz/")
+    assert status == 404
+
+    # Normaler Request bleibt geloggt
+    status, _, _ = _request(port, "/")
+    assert status == 200
+
+    lines = (root / "access-log.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    recs = [json.loads(line) for line in lines]
+    assert [(r["method"], r["path"]) for r in recs] == [
+        ("POST", "/healthz"),
+        ("GET", "/healthz/"),
+        ("GET", "/"),
+    ]
+
+
 # ---------- d) CLI-Verkabelung: --token / --access-log / Env ----------
 
 def test_serve_cli_flags_and_env_precedence(monkeypatch, tmp_path):

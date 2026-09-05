@@ -10,8 +10,14 @@ Design-Entscheidungen:
       {"targets": [
           {"url": "https://fibu.example/hook",
            "secret": "…",            // optional, aktiviert HMAC-SHA256-Signatur
-           "timeout": 10}            // optional, Sekunden (Default 10)
+           "timeout": 5}             // optional, Sekunden (Default 5)
       ]}
+
+- **Parallelität**: Der Versand je Ingest-Batch läuft über einen begrenzten
+  ThreadPool (``MAX_WORKERS = 5``). Die Batch-Latenz ist damit das Maximum
+  (nicht die Summe) der Ziel-Latenzen, begrenzt durch das Ziel-Timeout —
+  worst case ``ceil(anzahl_ziele / 5) * timeout``. Ein hängendes Ziel
+  blockiert die anderen Ziele und den Ingest nicht.
 
 - **Fail-open**: Der Webhook-Versand läuft NACH dem append-only Index-Append
   und darf den Ingest niemals scheitern lassen. Fehler werden je Ziel als
@@ -34,10 +40,14 @@ import json
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 WEBHOOKS_FILE = "webhooks.json"
-DEFAULT_TIMEOUT_S = 10.0
+DEFAULT_TIMEOUT_S = 5.0
+# Begrenzter Pool je Ingest-Batch: genug Paralleität für typische
+# Fachsoftware-Setups, ohne beliebige Thread-Zahlen bei vielen Zielen.
+MAX_WORKERS = 5
 
 
 def load_targets(root: str | Path) -> list[dict]:
@@ -106,38 +116,53 @@ def _sign(secret: str, timestamp: str, body: bytes) -> str:
     return "sha256=" + mac.hexdigest()
 
 
+def _send_target(target: dict, body: bytes, doc_id: str) -> dict:
+    """Versendet den Payload an EIN Ziel; Rückgabe wie dispatch (fail-open).
+
+    Eigene Funktion (statt Inline-Loop), damit dispatch die Ziele im
+    ThreadPool parallel abarbeiten kann.
+    """
+    url = target["url"]
+    timeout = target["timeout"]
+    ts = str(int(time.time()))
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-EAH-Event": "invoice.archived",
+        "X-EAH-Doc-Id": doc_id,
+        "X-EAH-Timestamp": ts,
+    }
+    if target["secret"]:
+        headers["X-EAH-Signature"] = _sign(target["secret"], ts, body)
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = resp.status
+        return {"url": url, "status": "ok" if code < 400 else "failed",
+                "detail": f"HTTP {code}"}
+    except urllib.error.HTTPError as exc:
+        return {"url": url, "status": "failed", "detail": f"HTTP {exc.code}"}
+    except Exception as exc:  # noqa: BLE001 — fail-open: Netz-/Timeout-/DNS-Fehler
+        return {"url": url, "status": "failed", "detail": f"{type(exc).__name__}: {exc}"[:200]}
+
+
 def dispatch(root: str | Path, entry, base_url: str | None = None) -> list[dict]:
     """Versendet den Entry an alle konfigurierten Ziele. Fail-open.
 
     Rückgabe: je Ziel ein Status-Dict ``{"url", "status", "detail"}`` mit
     status ∈ {"ok", "failed", "none"}. Kein Ziel konfiguriert → leere Liste
     (die Aufrufer unterscheiden das von "alles ok").
+
+    Parallel über einen begrenzten ThreadPool (MAX_WORKERS); Ergebnisse
+    werden in Ziel-Reihenfolge gesammelt (deterministisch), die Batch-Laufzeit
+    richtet sich aber nach dem langsamsten Ziel (Timeout), nicht nach der Summe.
     """
     targets = load_targets(root)
     if not targets:
         return []
     body = build_payload(entry, base_url=base_url)
-    results: list[dict] = []
-    for t in targets:
-        url = t["url"]
-        timeout = t["timeout"]
-        ts = str(int(time.time()))
-        headers = {
-            "Content-Type": "application/json; charset=utf-8",
-            "X-EAH-Event": "invoice.archived",
-            "X-EAH-Doc-Id": entry.doc_id,
-            "X-EAH-Timestamp": ts,
-        }
-        if t["secret"]:
-            headers["X-EAH-Signature"] = _sign(t["secret"], ts, body)
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                code = resp.status
-            results.append({"url": url, "status": "ok" if code < 400 else "failed",
-                            "detail": f"HTTP {code}"})
-        except urllib.error.HTTPError as exc:
-            results.append({"url": url, "status": "failed", "detail": f"HTTP {exc.code}"})
-        except Exception as exc:  # noqa: BLE001 — fail-open: Netz-/Timeout-/DNS-Fehler
-            results.append({"url": url, "status": "failed", "detail": f"{type(exc).__name__}: {exc}"[:200]})
+    doc_id = entry.doc_id
+    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(targets))) as pool:
+        # map liefert Ergebnisse in Ziel-Reihenfolge (unabhängig von der
+        # Fertigstellungs-Reihenfolge) und join't die Threads am Ende.
+        results = list(pool.map(lambda t: _send_target(t, body, doc_id), targets))
     return results

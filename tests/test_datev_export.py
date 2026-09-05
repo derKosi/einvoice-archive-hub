@@ -5,8 +5,9 @@ Offline-Strategie wie test_tsa_chain/test_webhooks: Der Netz-Seam
 lokalen stdlib-HTTPServer (Port 0) gefahren — kein Fremdservice, keine
 echten Zugangsdaten. Abgedeckt: Bundle (valid-only, Struktur, Manifest,
 PDF, Mandant, fehlende Blobs), Multipart-Wire-Format, Push inkl.
-Idempotenz (duplicate/skip), dry-run ohne Netz, Preflight/Exit-Codes und
-die Garantie, dass nie Token im Push-Log landen.
+Idempotenz (duplicate/skip), dry-run ohne Netz, Preflight/Exit-Codes,
+das base_url-Gate (https-Freigabe, kaputte URLs) und die Garantie, dass
+nie Token im Push-Log landen.
 """
 from __future__ import annotations
 
@@ -16,10 +17,14 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import pytest
+
 from einvoice_archive_hub.cli import main
 from einvoice_archive_hub.datevexport import (
     MANIFEST_FIELDS,
+    BaseUrlError,
     DatevConfig,
+    base_url_preflight,
     build_metadata,
     build_multipart,
     export_datev,
@@ -259,7 +264,7 @@ def test_push_happy_path(tmp_path):
     try:
         store = _store(tmp_path, with_invalid=True)
         log = tmp_path / "datev-push-log.jsonl"
-        report = push_entries(store, _push_cfg(srv.base_url), TOKEN, log_path=log)
+        report = push_entries(store, _push_cfg(srv.base_url), TOKEN, log_path=log, allow_insecure=True)
         assert report.exit_code == 0
         assert [i.status for i in report.items] == ["pushed"]
         req = srv.requests[0]
@@ -278,13 +283,13 @@ def test_push_duplicate_is_not_error(tmp_path):
     try:
         store = _store(tmp_path)
         log = tmp_path / "datev-push-log.jsonl"
-        report = push_entries(store, _push_cfg(srv.base_url), TOKEN, log_path=log)
+        report = push_entries(store, _push_cfg(srv.base_url), TOKEN, log_path=log, allow_insecure=True)
         assert report.exit_code == 0
         assert [i.status for i in report.items] == ["duplicate"]
         rec = json.loads(log.read_text(encoding="utf-8").strip())
         assert rec["status"] == "duplicate"
         # Der duplicate-Eintrag zählt als "erledigt" — der nächste Lauf skippt.
-        report2 = push_entries(store, _push_cfg(srv.base_url), TOKEN, log_path=log)
+        report2 = push_entries(store, _push_cfg(srv.base_url), TOKEN, log_path=log, allow_insecure=True)
         assert [i.status for i in report2.items] == ["skipped"] and report2.exit_code == 0
         assert len(srv.requests) == 1
     finally:
@@ -299,7 +304,7 @@ def test_push_http_error_is_error_and_exit_1(tmp_path):
             d = (DATA / name).read_bytes()
             store.store(d, _FakeValidation(), business=extract_business(d), render_view=False)
         log = tmp_path / "datev-push-log.jsonl"
-        report = push_entries(store, _push_cfg(srv.base_url), TOKEN, log_path=log)
+        report = push_entries(store, _push_cfg(srv.base_url), TOKEN, log_path=log, allow_insecure=True)
         statuses = [i.status for i in report.items]
         assert statuses == ["error", "pushed"]  # Lauf läuft über den Fehler hinweg
         assert report.exit_code == 1
@@ -324,7 +329,7 @@ def test_push_skip_via_log(tmp_path, monkeypatch):
         raise AssertionError("Netz-Verbot verletzt: skip darf keinen HTTP-Aufruf machen")
 
     monkeypatch.setattr("einvoice_archive_hub.datevexport._http_request", _canary)
-    report = push_entries(store, _push_cfg("http://127.0.0.1:1"), TOKEN, log_path=log)
+    report = push_entries(store, _push_cfg("http://127.0.0.1:1"), TOKEN, log_path=log, allow_insecure=True)
     assert [i.status for i in report.items] == ["skipped"] and report.exit_code == 0
     # Ein Skip schreibt keine Log-Zeile (kein Versuch): Log bleibt unverändert.
     assert len(log.read_text(encoding="utf-8").strip().splitlines()) == 1
@@ -340,7 +345,7 @@ def test_push_all_forces_repush(tmp_path):
         log.write_text(
             json.dumps({"sha256": entry.sha256, "status": "pushed"}) + "\n", encoding="utf-8"
         )
-        report = push_entries(store, _push_cfg(srv.base_url), TOKEN, force_all=True, log_path=log)
+        report = push_entries(store, _push_cfg(srv.base_url), TOKEN, force_all=True, log_path=log, allow_insecure=True)
         assert [i.status for i in report.items] == ["pushed"]
         assert len(srv.requests) == 1
         assert len(log.read_text(encoding="utf-8").strip().splitlines()) == 2
@@ -356,7 +361,8 @@ def test_push_dry_run_no_network_no_log(tmp_path, monkeypatch):
     store = _store(tmp_path, with_pdf=True)
     log = tmp_path / "datev-push-log.jsonl"
     report = push_entries(
-        store, _push_cfg("http://127.0.0.1:1"), TOKEN, include_pdf=True, dry_run=True, log_path=log
+        store, _push_cfg("http://127.0.0.1:1"), TOKEN, include_pdf=True, dry_run=True, log_path=log,
+        allow_insecure=True,
     )
     assert [i.status for i in report.items] == ["would-push", "would-push"]
     assert report.exit_code == 0
@@ -364,7 +370,7 @@ def test_push_dry_run_no_network_no_log(tmp_path, monkeypatch):
     # Bereits übertragene Dateien erscheinen als would-skip (Planbild des echten Laufs)
     entry = store.query(valid=True)[0]
     log.write_text(json.dumps({"sha256": entry.sha256, "status": "pushed"}) + "\n", encoding="utf-8")
-    report2 = push_entries(store, _push_cfg("http://127.0.0.1:1"), TOKEN, dry_run=True, log_path=log)
+    report2 = push_entries(store, _push_cfg("http://127.0.0.1:1"), TOKEN, dry_run=True, log_path=log, allow_insecure=True)
     assert [i.status for i in report2.items] == ["would-skip"]
 
 
@@ -377,7 +383,7 @@ def test_push_missing_blob_and_size_are_errors(tmp_path, monkeypatch):
         raise AssertionError("Netz-Verbot verletzt: fehlender Blob darf kein HTTP machen")
 
     monkeypatch.setattr("einvoice_archive_hub.datevexport._http_request", _canary)
-    report = push_entries(store, _push_cfg("http://127.0.0.1:1"), TOKEN, log_path=tmp_path / "log.jsonl")
+    report = push_entries(store, _push_cfg("http://127.0.0.1:1"), TOKEN, log_path=tmp_path / "log.jsonl", allow_insecure=True)
     assert report.exit_code == 1
     assert "Blob fehlt" in report.items[0].detail
 
@@ -423,7 +429,7 @@ def test_push_log_never_contains_token(tmp_path):
     try:
         store = _store(tmp_path)
         log = tmp_path / "datev-push-log.jsonl"
-        report = push_entries(store, _push_cfg(srv.base_url), TOKEN, log_path=log)
+        report = push_entries(store, _push_cfg(srv.base_url), TOKEN, log_path=log, allow_insecure=True)
         assert report.exit_code == 0
         content = log.read_text(encoding="utf-8")
         assert TOKEN not in content
@@ -465,3 +471,146 @@ def test_config_tolerance_and_flag_precedence(tmp_path):
     msgs = preflight(bare, [entry])
     assert any("doc_type 'Invoice'" in m for m in msgs)
     assert preflight(DatevConfig(client_id="x", default_document_type="D"), [type("E", (), {"business": {}})()]) == []
+
+
+# ---------- base_url-Gate & Push-Log-Robustheit (Top-10-Punkt 9) ----------
+
+
+def test_base_url_preflight_messages():
+    """Unit: Meldungen des base_url-Preflights (https-Gate, kaputte URL)."""
+    assert base_url_preflight(_push_cfg("https://accounting.example/v2")) == []
+    insecure = base_url_preflight(_push_cfg("http://sandbox.example/v2"))
+    assert len(insecure) == 1 and "--insecure-base-url" in insecure[0]
+    # Freigabe lässt gültiges http durch
+    assert base_url_preflight(_push_cfg("http://sandbox.example/v2"), allow_insecure=True) == []
+    # Kaputte URLs (kein Schema, kein Host) bleiben trotz Freigabe Fehler
+    for bad in ("accounting.example/api", "ftp://x/y", "", "https://"):
+        msgs = base_url_preflight(_push_cfg(bad), allow_insecure=True)
+        assert len(msgs) == 1 and "kaputte base_url" in msgs[0], bad
+
+
+def test_push_http_without_release_fails_before_network(tmp_path, monkeypatch, capsys):
+    """(a) http-base_url ohne Freigabe: CLI Exit 2 VOR dem ersten Netzaufruf;
+    push_entries (Direktaufruf) wirft BaseUrlError."""
+    base = tmp_path / "base"
+    arch = ArchiveStore(base / "tenants" / "k")
+    d = VALID_XML.read_bytes()
+    arch.store(d, _FakeValidation(), business=extract_business(d), render_view=False)
+    monkeypatch.setenv("EAH_DATEV_TOKEN", TOKEN)
+    monkeypatch.delenv("EAH_DATEV_INSECURE_BASE_URL", raising=False)
+
+    def _canary(*a, **kw):
+        raise AssertionError("Netz-Verbot verletzt: base_url-Gate muss vor dem Netz greifen")
+
+    monkeypatch.setattr("einvoice_archive_hub.datevexport._http_request", _canary)
+    rc = main([
+        "archive", "--root", str(base), "--tenant", "k", "export-datev", "--push",
+        "--client-id", CLIENT_ID, "--document-type", "Rechnungseingang",
+        "--base-url", "http://127.0.0.1:1/platform/v2",
+    ])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "kein https" in out and "--insecure-base-url" in out
+
+    store = ArchiveStore(base / "tenants" / "k")
+    with pytest.raises(BaseUrlError, match="kein https"):
+        push_entries(store, _push_cfg("http://127.0.0.1:1/platform/v2"), TOKEN)
+
+
+def test_push_http_with_flag_release_runs_and_warns(tmp_path, monkeypatch, capsys):
+    """(b) http mit expliziter Freigabe (--insecure-base-url): Push läuft,
+    laute stderr-WARNUNG bleibt sichtbar."""
+    srv = _PushServer([(201, b"{}")])
+    try:
+        base = tmp_path / "base"
+        arch = ArchiveStore(base / "tenants" / "k")
+        d = VALID_XML.read_bytes()
+        arch.store(d, _FakeValidation(), business=extract_business(d), render_view=False)
+        monkeypatch.setenv("EAH_DATEV_TOKEN", TOKEN)
+        monkeypatch.delenv("EAH_DATEV_INSECURE_BASE_URL", raising=False)
+        rc = main([
+            "archive", "--root", str(base), "--tenant", "k", "export-datev", "--push",
+            "--client-id", CLIENT_ID, "--document-type", "Rechnungseingang",
+            "--base-url", srv.base_url, "--insecure-base-url",
+        ])
+        assert rc == 0
+        assert len(srv.requests) == 1
+        err = capsys.readouterr().err
+        assert "WARNUNG" in err and "nicht-HTTPS" in err and "explizit freigegeben" in err
+    finally:
+        srv.stop()
+
+
+def test_push_http_with_env_release_for_config_path(tmp_path, monkeypatch, capsys):
+    """(b) Freigabe via EAH_DATEV_INSECURE_BASE_URL=1 für den Konfig-Pfad
+    (base_url aus datev.json) — gleichwertig zum CLI-Flag."""
+    srv = _PushServer([(201, b"{}")])
+    try:
+        base = tmp_path / "base"
+        tenant = base / "tenants" / "k"
+        tenant.mkdir(parents=True)
+        arch = ArchiveStore(tenant)
+        d = VALID_XML.read_bytes()
+        arch.store(d, _FakeValidation(), business=extract_business(d), render_view=False)
+        (tenant / "datev.json").write_text(json.dumps({
+            "client_id": CLIENT_ID,
+            "default_document_type": "Rechnungseingang",
+            "base_url": srv.base_url,
+        }), encoding="utf-8")
+        monkeypatch.setenv("EAH_DATEV_TOKEN", TOKEN)
+        monkeypatch.setenv("EAH_DATEV_INSECURE_BASE_URL", "1")
+        rc = main(["archive", "--root", str(base), "--tenant", "k", "export-datev", "--push"])
+        assert rc == 0
+        assert len(srv.requests) == 1
+        assert "WARNUNG" in capsys.readouterr().err
+    finally:
+        srv.stop()
+
+
+def test_push_broken_base_url_is_preflight_error(tmp_path, monkeypatch, capsys):
+    """(c) Offensichtlich kaputte base_url (kein Schema, kein Host) →
+    Preflight-Fehler vor Netz; Freigabe rettet keine kaputte URL."""
+    base = tmp_path / "base"
+    arch = ArchiveStore(base / "tenants" / "k")
+    d = VALID_XML.read_bytes()
+    arch.store(d, _FakeValidation(), business=extract_business(d), render_view=False)
+    monkeypatch.setenv("EAH_DATEV_TOKEN", TOKEN)
+    monkeypatch.setenv("EAH_DATEV_INSECURE_BASE_URL", "1")
+
+    def _canary(*a, **kw):
+        raise AssertionError("Netz-Verbot verletzt: kaputte URL muss vor dem Netz auffallen")
+
+    monkeypatch.setattr("einvoice_archive_hub.datevexport._http_request", _canary)
+    for bad in ("accounting.example/api", "ftp://accounting.example/api"):
+        rc = main([
+            "archive", "--root", str(base), "--tenant", "k", "export-datev", "--push",
+            "--client-id", CLIENT_ID, "--document-type", "Rechnungseingang",
+            "--base-url", bad,
+        ])
+        out = capsys.readouterr().out
+        assert rc == 2, bad
+        assert "kaputte base_url" in out, bad
+
+    store = ArchiveStore(base / "tenants" / "k")
+    with pytest.raises(BaseUrlError, match="kaputte base_url"):
+        push_entries(store, _push_cfg("accounting.example/api"), TOKEN)
+
+
+def test_push_log_write_error_warns_but_does_not_abort(tmp_path, capsys):
+    """(d) Unbeschreibbares Push-Log (Verzeichnis statt Datei): laute
+    stderr-WARNUNG mit Idempotenz-Hinweis; Push-Ergebnis unverändert,
+    kein Abbruch."""
+    srv = _PushServer([(201, b"{}")])
+    try:
+        store = _store(tmp_path)
+        log = tmp_path / "log-dir"
+        log.mkdir()  # open("a") auf ein Verzeichnis → IsADirectoryError (OSError)
+        report = push_entries(
+            store, _push_cfg(srv.base_url), TOKEN, log_path=log, allow_insecure=True
+        )
+        assert report.exit_code == 0
+        assert [i.status for i in report.items] == ["pushed"]
+        err = capsys.readouterr().err
+        assert "WARNUNG" in err and "Push-Log" in err and "Doppel-Push" in err
+    finally:
+        srv.stop()

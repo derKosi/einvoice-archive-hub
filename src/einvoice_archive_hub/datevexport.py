@@ -32,6 +32,13 @@ Design-Entscheidungen (bewusst):
   einzeln wiederholbar, ohne das XML erneut zu senden.
 - **Kein Retry-Queue** (gleiche Philosophie wie webhooks.py): ein Lauf,
   sichtbare Status je Datei, der nächste Lauf überspringt Bekanntes.
+- **base_url nur mit Freigabe außerhalb von HTTPS**: Abweichende API-Basen
+  (Sandbox/Test/Mock) sind häufig plain HTTP — der Push startet daher nur
+  mit expliziter Freigabe (``--insecure-base-url`` bzw.
+  ``EAH_DATEV_INSECURE_BASE_URL=1``); ohne Freigabe bricht der Preflight
+  vor dem ersten Netzaufruf ab (Exit 2), bei Freigabe läuft eine laute
+  stderr-WARNUNG mit. Offensichtlich kaputte URLs (kein http(s)-Schema,
+  kein Host) sind immer ein Preflight-Fehler.
 - **Keine neuen Dependencies** (stdlib ``urllib``/``uuid``/``csv``/``json``).
 """
 from __future__ import annotations
@@ -39,6 +46,7 @@ from __future__ import annotations
 import csv
 import json
 import shutil
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -52,6 +60,9 @@ CONFIG_FILE = "datev.json"
 EXPORT_DIR_NAME = "datev-export"
 PUSH_LOG_NAME = "datev-push-log.jsonl"
 MANIFEST_NAME = "manifest.csv"
+# Env-Freigabe für eine Nicht-HTTPS-base_url (Konfig-Pfad datev.json);
+# CLI-Pfad: --insecure-base-url (siehe cli.py). Beide wirken gleich.
+INSECURE_BASE_URL_ENV = "EAH_DATEV_INSECURE_BASE_URL"
 # DATEV-Limit je Datei (öffentlich dokumentiert); als Konstante, damit Tests
 # und abweichende Umgebungen (Sandbox) nicht am Wert hängen.
 MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
@@ -431,13 +442,65 @@ def _load_push_log(log_path: Path) -> set:
 
 def _append_push_log(log_path: Path, record: dict) -> None:
     """Append-only JSONL, best-effort — ein Log-Schreibfehler darf den
-    Übertragungs-Lauf nicht abbrechen (der Status wurde bereits ermittelt)."""
+    Übertragungs-Lauf nicht abbrechen (der Status wurde bereits ermittelt).
+
+    Der Fehler bleibt aber NICHT still: Ohne Log-Eintrag fehlt die
+    Idempotenz-Basis — der nächste Lauf würde die Datei als noch nicht
+    übertragen sehen und erneut pushen (Doppel-Push-Risiko).
+    """
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-    except OSError:
-        pass
+    except OSError as exc:
+        print(
+            f"WARNUNG: Push-Log {log_path} nicht beschreibbar ({exc}) — "
+            "Übertragung läuft weiter, aber dieser Lauf ist NICHT "
+            "idempotent protokolliert (Doppel-Push beim nächsten Lauf möglich).",
+            file=sys.stderr,
+        )
+
+
+class BaseUrlError(ValueError):
+    """base_url-Verstoß (kaputt oder nicht freigegebenes Nicht-HTTPS).
+
+    Wird von push_entries VOR dem ersten Netzaufruf geworfen; die CLI
+    prüft dieselbe Logik bereits im Preflight (Exit 2) und erreicht den
+    Fehlerfall für den Nutzer daher nie.
+    """
+
+
+def base_url_preflight(cfg: DatevConfig, *, allow_insecure: bool = False) -> list[str]:
+    """base_url-Verstöße VOR dem ersten Netzaufruf (deutsche Meldungen).
+
+    Offensichtlich kaputte URLs (kein http(s)-Schema, kein Host) sind immer
+    Fehler. Nicht-HTTPS ist ein Fehler, außer explizit freigegeben
+    (``--insecure-base-url`` bzw. ``EAH_DATEV_INSECURE_BASE_URL=1``) —
+    abweichende API-Basen für Sandbox/Test/Mock sind häufig plain HTTP.
+    """
+    url = cfg.base_url
+    parsed = urllib.parse.urlparse(url or "")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return [
+            f"kaputte base_url {url!r} — https://<host>/… erwartet "
+            "(datev.json: base_url bzw. --base-url)"
+        ]
+    if parsed.scheme != "https" and not allow_insecure:
+        return [
+            f"base_url {url!r} nutzt kein https — bewusste Freigabe nötig: "
+            f"--insecure-base-url bzw. {INSECURE_BASE_URL_ENV}=1 "
+            "(sonst Abbruch vor dem ersten Netzaufruf)"
+        ]
+    return []
+
+
+def _warn_insecure_base_url(cfg: DatevConfig) -> None:
+    """Laute stderr-WARNUNG beim freigegebenen Nicht-HTTPS-Push (einmal je Lauf)."""
+    print(
+        f"WARNUNG: DATEV-Push an nicht-HTTPS base_url {cfg.base_url!r} — "
+        "Token und Belege laufen unverschlüsselt (explizit freigegeben).",
+        file=sys.stderr,
+    )
 
 
 def preflight(cfg: DatevConfig, entries: list) -> list[str]:
@@ -476,6 +539,7 @@ def push_entries(
     force_all: bool = False,
     dry_run: bool = False,
     log_path: Path | None = None,
+    allow_insecure: bool = False,
 ) -> PushReport:
     """Überträgt valide Belege an accounting:documents (oder plant in dry_run).
 
@@ -483,7 +547,21 @@ def push_entries(
     pushed/duplicate) wird übersprungen, ``force_all`` übersteuert das.
     Je Versuch (pushed/duplicate/error) wird eine Log-Zeile geschrieben —
     auch Fehler bleiben damit auditierbar. dry_run: kein Netz, kein Log.
+
+    base_url-Gate: kaputte oder nicht freigegebene Nicht-HTTPS-URLs werfen
+    ``BaseUrlError`` VOR dem ersten Netzaufruf (Freigabe via
+    ``allow_insecure`` = --insecure-base-url / EAH_DATEV_INSECURE_BASE_URL);
+    bei freigegebenem Nicht-HTTPS läuft eine laute stderr-WARNUNG. Das Gate
+    gilt für den ganzen Push-Auftrag — auch für dry_run, damit der Plan
+    nicht aus einer Konfiguration erzeugt wird, die der echte Lauf
+    zurückweisen würde.
     """
+    problems = base_url_preflight(cfg, allow_insecure=allow_insecure)
+    if problems:
+        raise BaseUrlError("; ".join(problems))
+    if urllib.parse.urlparse(cfg.base_url).scheme != "https":
+        _warn_insecure_base_url(cfg)
+
     report = PushReport(dry_run=dry_run)
     entries = select_entries(store)
     # Das Log wird auch im dry_run gelesen (nur Lesen ist harmlos): "would-skip"

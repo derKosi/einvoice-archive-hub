@@ -127,6 +127,12 @@ Archiv-Root — und damit je Mandant — in `webhooks.json`:
   kann den Ingest nie scheitern lassen. Fehler werden sichtbar ausgewiesen
   (CLI-Zeile `webhook [FEHLER] …`, API-Feld `webhooks` im Ingest-Response,
   stderr im Server) — niemals still.
+- **Latenzmodell**: Der Versand je Ingest-Batch läuft parallel über einen
+  begrenzten ThreadPool (**5 Worker**); das Ziel-Timeout beträgt Default
+  **5 s** (`timeout` in `webhooks.json`, je Ziel konfigurierbar). Die
+  Batch-Latenz ist damit das Maximum der Ziel-Latenzen, nicht deren Summe —
+  worst case `ceil(Ziele / 5) × Timeout`. Ein hängendes Ziel blockiert die
+  anderen Ziele und den Ingest nicht.
 - **Idempotenz**: Ein Dedup-Treffer (bereits archivierter Beleg) löst kein
   Event aus.
 
@@ -173,6 +179,11 @@ Belege-online-Posteingang (DATEV Unternehmen online). Details: `docs/datev-expor
   `default_document_type`, optional `category`/`folder`/`register`/`note_prefix`.
 - **Token nie argv**: `--token-file` (erste nicht-leere Zeile, hat Vorrang)
   oder `EAH_DATEV_TOKEN` — bewusst kein `--token`-Flag (Prozesslisten).
+- **base_url-Gate**: Der Push läuft nur gegen HTTPS; eine Nicht-HTTPS-
+  `base_url` (Sandbox/Test/Mock) muss explizit freigegeben werden
+  (`--insecure-base-url` bzw. `EAH_DATEV_INSECURE_BASE_URL=1`) und läuft dann
+  mit lauter stderr-WARNUNG. Ohne Freigabe wie bei offensichtlich kaputten
+  URLs: Preflight-Fehler (Exit 2) vor dem ersten Netzaufruf.
 - **Upload-Namen = SHA-256**: DATEVs Duplikatprüfung (#DCO01253, gleicher Name +
   Belegtyp) bedeutet damit exakt „bytengleiche Datei bereits übertragen" und
   wird als `duplicate` gemeldet, nicht als Fehler — der nächste Lauf skippt
@@ -207,7 +218,10 @@ Ohne weitere Konfiguration verhält sich der Server exakt wie bisher
 - **Body-Limit**: Request-Bodies sind auf **25 MB** begrenzt
   (Content-Length wird früh geprüft, das Lesen zusätzlich gekappt) → 413.
 - **Access-Log-Felder**: `ts` (ISO-8601 UTC), `method`, `path`, `status`,
-  `bytes_out`, `remote`, `auth`. Schreibfehler im Log stoppen den Server nicht.
+  `bytes_out`, `remote`, `auth`. GET `/healthz` (Liveness-Probe) wird
+  vollständig nicht protokolliert — Abweichungen (POST, Trailing-Slash)
+  und alle anderen Pfade erscheinen. Schreibfehler im Log stoppen den
+  Server nicht.
 
 ### Evidence Records: Head extern ablegen
 

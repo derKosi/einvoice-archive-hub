@@ -32,7 +32,9 @@ gehören nicht in die Finanzbuchhaltung der Kanzlei.
 Wie `webhooks.json` je Archiv-Root — und damit je Mandant. Fehlende/kaputte
 Datei ist kein harter Fehler (Defaults); die Push-Pflichtfelder prüft der
 Preflight mit klaren Meldungen. Flags (`--client-id`, `--document-type`,
-`--base-url`) haben Vorrang.
+`--base-url`) haben Vorrang. Nicht-HTTPS-`base_url` (z. B. Sandbox/Mock)
+muss zusätzlich mit `--insecure-base-url` bzw. `EAH_DATEV_INSECURE_BASE_URL=1`
+freigegeben werden (siehe „base_url-Gate“).
 
 ```json
 {
@@ -59,7 +61,7 @@ Preflight mit klaren Meldungen. Flags (`--client-id`, `--document-type`,
 | `default_document_type` | Fallback (Pflicht, wenn Belege ohne erkennbaren `doc_type` vorliegen — möglich bei Belegen ohne auswertbare Strukturdaten) |
 | `category`/`folder`/`register` | Optionale Ablage-Hierarchie in Belege online; **nur vollständig** — unvollständige Ebenen werden verworfen, nicht invalid |
 | `note_prefix` | Präfix für das DATEV-`note` (ergänzt um Rechnungsnummer, Lieferant, Datum — Kompensation für den SHA-256-Dateinamen) |
-| `base_url` | Abweichende API-Basis (Sandbox/Test/Mock); Default: Produktionsendpunkt |
+| `base_url` | Abweichende API-Basis (Sandbox/Test/Mock); Default: Produktionsendpunkt. Nur HTTPS — Nicht-HTTPS erfordert die explizite Freigabe `--insecure-base-url` bzw. `EAH_DATEV_INSECURE_BASE_URL=1`; offensichtlich kaputte URLs (kein http(s)-Schema, kein Host) sind immer ein Preflight-Fehler |
 | `timeout` | Je-Datei-Timeout in Sekunden (Default 30) |
 
 ## Das Bundle (`<root>/datev-export/`)
@@ -88,10 +90,23 @@ verifizieren also weiterhin; für ein inhaltlich frisches Bundle einen neuen
   serverseitigem 201 ab (z. B. Read-Timeout), meldet der nächste Lauf
   `duplicate` und der Exit bleibt 0 — das ist korrekt und sollte nicht in
   einen Fehler „verbessert“ werden.
+- **base_url-Gate**: Der Push startet nur gegen HTTPS. Abweichende API-Basen
+  für Sandbox/Test/Mock sind häufig plain HTTP — sie laufen nur mit
+  **expliziter Freigabe** (`--insecure-base-url` für den CLI-Pfad,
+  `EAH_DATEV_INSECURE_BASE_URL=1` für den `datev.json`-Pfad; beide wirken
+  gleich) und dann mit lauter stderr-WARNUNG. Ohne Freigabe bricht der
+  Preflight vor dem ersten Netzaufruf ab (Exit 2); offensichtlich kaputte
+  URLs (kein http(s)-Schema, kein Host) sind trotz Freigabe Preflight-Fehler.
+  Das Gate gilt für den ganzen Push-Auftrag inklusive `--dry-run` — der Plan
+  entsteht nicht aus einer Konfiguration, die der echte Lauf zurückweisen
+  würde.
 - **Idempotenz**: `datev-push-log.jsonl` (append-only, im Archiv-Root) hält je
   Versuch `{ts, doc_id, sha256, kind, status, detail}` — niemals Zugangsdaten.
   Bereits Übertragenes (pushed/duplicate) skippt der nächste Lauf; `--all`
-  überträgt erneut. Ein Skip schreibt keine Log-Zeile (kein Versuch).
+  überträgt erneut. Ein Skip schreibt keine Log-Zeile (kein Versuch). Ist das
+  Log nicht beschreibbar (z. B. Dateirechte), läuft die Übertragung weiter
+  (best-effort), aber mit lauter stderr-WARNUNG — ohne Log-Eintrag fehlt die
+  Idempotenz-Basis (Doppel-Push beim nächsten Lauf möglich).
 - **Per-Datei, nicht per-Entry**: XML und (bei `--include-pdf`) PDF sind
   getrennte Übertragungen mit eigenem Log-Eintrag — ein PDF-only-Fehler ist
   einzeln wiederholbar.
@@ -114,8 +129,9 @@ verifizieren also weiterhin; für ein inhaltlich frisches Bundle einen neuen
 Exit: `0` = alles übertragen/duplikat/übersprungen · `1` = mindestens ein
 echter Fehler (Rest des Laufs läuft weiter) · `2` = Konfigurationslücke —
 erkannt vom **Preflight vor dem ersten Netzaufruf** (fehlende `client_id`,
-fehlende Belegtyp-Zuordnung), damit nie ein Teil-Push unter falschem Belegtyp
-entsteht.
+fehlende Belegtyp-Zuordnung, kaputte oder nicht freigegebene Nicht-HTTPS-
+`base_url`), damit nie ein Teil-Push unter falschem Belegtyp oder gegen ein
+unerwünschtes Ziel entsteht.
 
 ## Freigabe-Hinweis (Referenz-Verifikation)
 

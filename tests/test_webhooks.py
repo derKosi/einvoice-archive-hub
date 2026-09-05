@@ -3,21 +3,25 @@
 Getestet wird gegen einen lokalen HTTP-Testserver (stdlib) — kein
 Fremdservice. Abgedeckt: Erfolgsfall inkl. HMAC-Signatur (verifizierbar),
 Ausfall/Timeout (Ingest bleibt ok, Fehler sichtbar), Konfiguration je
-Mandanten-Root, Idempotenz (Re-Upload löst keinen Webhook aus).
+Mandanten-Root, Idempotenz (Re-Upload löst keinen Webhook aus) sowie der
+parallele Versand (hängendes Ziel blockiert den Batch nicht bis
+Summe-der-Timeouts).
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 
 from einvoice_archive_hub.cli import main
-from einvoice_archive_hub.webhooks import build_payload, load_targets
+from einvoice_archive_hub.webhooks import build_payload, dispatch, load_targets
 
 REPO = Path(__file__).resolve().parents[1]
 DATA = REPO / "data" / "kosuit-testsuite"
@@ -25,9 +29,14 @@ VALID_XML = DATA / "01.01a-INVOICE_ubl.xml"
 
 
 class _HookServer:
-    """Minimaler Empfangs-Server: hält Requests im Speicher, antwortet 200."""
+    """Minimaler Empfangs-Server: hält Requests im Speicher, antwortet 200.
 
-    def __init__(self, status: int = 200):
+    ``delay`` > 0 lässt den Handler vor der Antwort schlafen — je Instanz
+    ein eigener Port, damit sich langsame Ziele im Test nicht gegenseitig
+    serialisieren (HTTPServer ist single-threaded).
+    """
+
+    def __init__(self, status: int = 200, delay: float = 0.0):
         self.requests: list[dict] = []
         self.status = status
         outer = self
@@ -40,12 +49,15 @@ class _HookServer:
                     {"headers": {k.lower(): v for k, v in self.headers.items()},
                      "body": body}
                 )
+                if outer.delay:
+                    time.sleep(outer.delay)
                 self.send_response(outer.status)
                 self.end_headers()
 
             def log_message(self, fmt, *a):
                 pass
 
+        self.delay = delay
         self.srv = HTTPServer(("127.0.0.1", 0), H)
         self.port = self.srv.server_address[1]
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
@@ -57,6 +69,39 @@ class _HookServer:
     def stop(self):
         self.srv.shutdown()
         self.srv.server_close()
+
+
+class _HangingListener:
+    """TCP-Listener ohne Antwort: Verbindungen landen im Kernel-Backlog,
+    es wird nie gelesen/geschrieben — urlopen bleibt bis zum Timeout hängen.
+    (Kein Handler-Thread, daher problemlos zu entsorgen.)"""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.port = self.sock.getsockname()[1]
+
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/hook"
+
+    def stop(self):
+        self.sock.close()
+
+
+class _FakeEntry:
+    """Duck-typed Entry-Stub für direkte dispatch()-Aufrufe (wie test_datev_export)."""
+
+    business = {}
+    doc_id = "deadbeefdeadbeef"
+    sha256 = "de" * 32
+    entry_hash = "ca" * 32
+    received_at = "2026-09-06T00:00:00Z"
+    filename = "test.xml"
+    valid = True
+    scenario = "Test-Szenario"
+    spec_id = None
+    finding_count = 0
 
 
 @pytest.fixture()
@@ -114,6 +159,89 @@ def test_build_payload_contains_core_fields(tmp_path):
     assert payload["entry_hash"] == entry.entry_hash
     assert payload["valid"] is True
     assert "business" in payload and payload["business"]
+
+
+# ---------- Unit: dispatch() — paralleler Batch ----------
+
+
+def test_dispatch_parallel_hanging_target_does_not_block_batch(tmp_path):
+    """3 Ziele, eines hängt bis zum Timeout: Der Batch endet nach ~max(Latenzen),
+    NICHT nach der Summe (seriell wäre 1.0 + 0.6 + 0.6 s), und beide anderen
+    Ziele wurden gefeuert."""
+    fast1, fast2 = _HookServer(delay=0.6), _HookServer(delay=0.6)
+    hanging = _HangingListener()
+    try:
+        root = tmp_path / "arch"
+        root.mkdir()
+        _write_config(root, [
+            {"url": hanging.url(), "timeout": 1},
+            {"url": fast1.url()},
+            {"url": fast2.url()},
+        ])
+        started = time.monotonic()
+        results = dispatch(root, _FakeEntry())
+        elapsed = time.monotonic() - started
+
+        assert [r["url"] for r in results] == [hanging.url(), fast1.url(), fast2.url()]
+        assert results[0]["status"] == "failed"  # Timeout beim Hänger
+        assert results[1]["status"] == "ok" and results[2]["status"] == "ok"
+        # Parallel: ~1 s (Hänger-Timeout dominiert); seriell wären ~2.2 s.
+        assert elapsed < 1.8, f"Batch dauerte {elapsed:.2f}s — wirkt seriell"
+        # Beide schnellen Ziele tatsächlich gefeuert
+        assert len(fast1.requests) == 1 and len(fast2.requests) == 1
+    finally:
+        fast1.stop()
+        fast2.stop()
+        hanging.stop()
+
+
+def test_dispatch_mixed_results_counted_per_target(tmp_path):
+    """Gemischte Ergebnisse (ok / HTTP 500 / nicht erreichbar): je Ziel ein
+    korrekter Status im Ergebnis — Zählung und Detail bleiben zuverlässig."""
+    ok_srv = _HookServer(status=200)
+    err_srv = _HookServer(status=500)
+    try:
+        root = tmp_path / "arch"
+        root.mkdir()
+        unreachable = "http://127.0.0.1:1/unreachable"
+        _write_config(root, [
+            {"url": err_srv.url()},
+            {"url": unreachable, "timeout": 1},
+            {"url": ok_srv.url()},
+        ])
+        results = dispatch(root, _FakeEntry())
+        by_url = {r["url"]: r for r in results}
+        assert len(results) == 3
+        assert by_url[ok_srv.url()]["status"] == "ok"
+        assert by_url[ok_srv.url()]["detail"] == "HTTP 200"
+        assert by_url[err_srv.url()]["status"] == "failed"
+        assert by_url[err_srv.url()]["detail"] == "HTTP 500"
+        assert by_url[unreachable]["status"] == "failed"
+        assert by_url[unreachable]["detail"]  # sichtbarer Fehlergrund
+        # Ergebnis-Reihenfolge folgt der Ziel-Reihenfolge (deterministisch)
+        assert [r["url"] for r in results] == [err_srv.url(), unreachable, ok_srv.url()]
+    finally:
+        ok_srv.stop()
+        err_srv.stop()
+
+
+def test_put_webhook_mixed_results_reported_per_target(tmp_path, hook_server, capsys):
+    """CLI-Integration gemischt: eine OK-Zeile und eine FEHLER-Zeile — die
+    Erfolgs-Buchhaltung zählt je Ziel, nicht je Batch."""
+    err_srv = _HookServer(status=500)
+    try:
+        root = tmp_path / "arch"
+        root.mkdir()
+        _write_config(root, [{"url": hook_server.url()}, {"url": err_srv.url()}])
+        rc = _put(root)
+        assert rc == 0  # fail-open: Exit-Code nur über Validierung
+        out = capsys.readouterr().out
+        assert out.count("webhook [OK    ]") == 1
+        assert out.count("webhook [FEHLER]") == 1
+        assert len(hook_server.requests) == 1
+        assert len(err_srv.requests) == 1
+    finally:
+        err_srv.stop()
 
 
 # ---------- CLI-Integration ----------

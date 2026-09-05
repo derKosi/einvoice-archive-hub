@@ -182,6 +182,13 @@ def _add_archive(p):
         help="Abweichende API-Basis (Sandbox/Test/Mock); überschreibt datev.json",
     )
     dv.add_argument(
+        "--insecure-base-url", action="store_true",
+        help="Nicht-HTTPS base_url (z. B. Sandbox/Mock) bewusst freigeben — "
+             "ohne diese Freigabe bricht der Push vor dem ersten Netzaufruf "
+             "ab (Exit 2). Alternative: EAH_DATEV_INSECURE_BASE_URL=1. "
+             "Kaputte URLs (kein Schema/Host) bleiben immer ein Fehler.",
+    )
+    dv.add_argument(
         "--token-file", default=None, metavar="PFAD",
         help="Bearer-Token aus Datei (erste nicht-leere Zeile). Bewusst kein --token: "
              "Token erscheinen in Prozesslisten (ps). Alternative: EAH_DATEV_TOKEN — "
@@ -599,7 +606,9 @@ def _cmd_archive(args) -> int:
 
     if args.op == "export-datev":
         from .datevexport import (
+            INSECURE_BASE_URL_ENV,
             PUSH_LOG_NAME,
+            base_url_preflight,
             export_datev,
             load_config,
             preflight,
@@ -621,8 +630,10 @@ def _cmd_archive(args) -> int:
             return 0
 
         # Preflight VOR dem ersten Netzaufruf: kein Teil-Push unter falschem
-        # oder fehlendem Belegtyp (Exit 2, noch kein Upload versucht).
-        for msg in preflight(cfg, entries):
+        # oder fehlendem Belegtyp; die base_url-Güte (https-Gate, kaputte
+        # URLs) gehört in dieselbe Phase (Exit 2).
+        allow_insecure = bool(args.insecure_base_url) or _env_flag(INSECURE_BASE_URL_ENV)
+        for msg in preflight(cfg, entries) + base_url_preflight(cfg, allow_insecure=allow_insecure):
             print(f"FEHLER: {msg}")
             return 2
 
@@ -636,7 +647,7 @@ def _cmd_archive(args) -> int:
         report = push_entries(
             store, cfg, token or "",
             include_pdf=args.include_pdf, force_all=args.all, dry_run=bool(args.dry_run),
-            log_path=log_path,
+            log_path=log_path, allow_insecure=allow_insecure,
         )
         marks = {"pushed": "OK", "duplicate": "DUP", "skipped": "SKIP",
                  "error": "FEHLER", "would-push": "PLAN", "would-skip": "SKIP"}

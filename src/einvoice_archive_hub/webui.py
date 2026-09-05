@@ -113,6 +113,14 @@ def build_server(
         """Append-only JSONL im Archiv-Root; Fehler sind best-effort."""
         if not access_log:
             return
+        # Liveness-Probes vollständig ausnehmen (Container-Healthchecks
+        # pollen im Sekundentakt und würden das Log fluten): strikt
+        # GET auf exakt /healthz (geparster Pfad — derselbe Match wie im
+        # Handler, daher gilt GET /healthz?query ebenfalls als Probe).
+        # Abweichungen — POST /healthz, /healthz/ mit Trailing-Slash —
+        # und jeder andere Pfad bleiben protokolliert.
+        if method == "GET" and urlparse(path).path == "/healthz":
+            return
         try:
             rec = {
                 "ts": datetime.now(timezone.utc)
