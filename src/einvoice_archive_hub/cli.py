@@ -297,6 +297,25 @@ def _verify_timestamps_cmd(store, args) -> int:
     return 1 if counts["failed"] else 0
 
 
+def _claim_new_tenant_dir(base_root: Path, tenant: str) -> bool:
+    """Exklusiver Neuanlage-Claim per os.mkdir (atomar, ohne Check-then-Act-Fenster).
+
+    True = wir haben das Verzeichnis NEU angelegt (wir sind der Anleger und
+    müssen das Lizenz-Limit prüfen). False = FileExistsError — es existierte
+    bereits (Bestandsmandant → nie begrenzt). os.mkdir ist die einzige
+    portabele exklusive Dateisystem-Primitive: Der bisherige is_dir()-Check
+    hätte ein TOCTOU-Fenster, in dem zwei parallele Neuanlagen beide die
+    Limit-Prüfung gegen denselben Zählstand passieren.
+    """
+    tenants_dir = base_root / "tenants"
+    tenants_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(tenants_dir / tenant)
+    except FileExistsError:
+        return False
+    return True
+
+
 def _tenant_license_gate(args) -> int:
     """Lizenz-Gate für die NEUANLAGE eines Mandanten (nur 'put').
 
@@ -304,24 +323,36 @@ def _tenant_license_gate(args) -> int:
     views an — der Mandanten-Ordner wäre danach bereits "existierend" und
     die Neuanlage unauffindbar. Bestehende Mandanten bleiben immer
     beschreibbar (kein Lockout, keine GoBD-Verfügbarkeitsverletzung);
-    Evaluationsmodus: 1 Mandant. Rückgabe: Exit-Code (0 = ok).
+    Evaluationsmodus: 1 Mandant.
+
+    Ablauf: exklusiver Claim des Mandanten-Verzeichnisses (os.mkdir,
+    FileExistsError = Bestandsmandant → frei); nur der Anleger prüft das
+    Limit — gegen die Bestandsmenge VOR seinem Claim (der frische Ordner
+    zählt in der Zählung schon mit und wird abgezogen, siehe
+    check_new_tenant_claimed). Bei Limit-Überschreitung wird der frische
+    (noch leere) Ordner best-effort wieder entfernt — es bleibt kein
+    halber Mandanten-Root zurück. Rückgabe: Exit-Code (0 = ok).
     """
     if getattr(args, "op", None) not in ("put", None):
         return 0  # Lese-Operationen (list/verify/…) begrenzen — nur erzeugende Pfade: put + watch (op=None)
     tenant = args.tenant or os.environ.get("EAH_TENANT") or None
     if not tenant:
         return 0
-    from .licensing import check_new_tenant_allowed, find_license
+    from .licensing import check_new_tenant_claimed, find_license
 
     base_root_arg = args.root or os.environ.get("EAH_ROOT")
     if not base_root_arg:
         return 0  # _resolve_root hätte ohne Root bereits mit Exit 2 abgebrochen
     base_root = Path(base_root_arg)
-    if (base_root / "tenants" / tenant).is_dir():
+    if not _claim_new_tenant_dir(base_root, tenant):
         return 0  # Bestandsmandant — nie begrenzen
     lic, _quelle = find_license(base_root)
-    err = check_new_tenant_allowed(base_root, lic)
+    err = check_new_tenant_claimed(base_root, lic)
     if err:
+        try:
+            os.rmdir(base_root / "tenants" / tenant)  # best-effort; schlägt fehl, falls nicht leer
+        except OSError:
+            pass
         print(f"FEHLER: {err}")
         return 2
     return 0
@@ -734,6 +765,17 @@ def _add_watch(p):
         help="Poll-Intervall in Sekunden (Default: 300, Minimum 10). Alternative: EAH_IMAP_INTERVAL.",
     )
     p.add_argument(
+        "--imap-socket-timeout", type=float, default=None, metavar="SEKUNDEN",
+        help="Socket-Timeout für IMAP-Verbindung/Operationen (Default: 60). "
+             "Timeouts sind normale Poll-Fehler (fail-open). Alternative: EAH_IMAP_SOCKET_TIMEOUT.",
+    )
+    p.add_argument(
+        "--imap-max-attachment-mb", type=float, default=None, metavar="MB",
+        help="Maximale Anhangsgröße in MB (Default: 25, wie das API-Body-Limit); "
+             "größere Anhänge werden übersprungen (Log-Zeile), die Mail gilt als bearbeitet. "
+             "Alternative: EAH_IMAP_MAX_ATTACHMENT_MB.",
+    )
+    p.add_argument(
         "--imap-no-tls", action="store_true",
         help="TLS deaktivieren (z. B. lokaler Dovecot im Netz) — Port-Default wird 143. "
              "Alternative: EAH_IMAP_NO_TLS=1.",
@@ -762,6 +804,17 @@ def _env_int(name: str) -> int | None:
         return None
 
 
+def _env_float(name: str) -> float | None:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        print(f"WARNUNG: {name}={raw!r} ist keine Zahl — Default wird verwendet.")
+        return None
+
+
 def _datev_token(args) -> str | None:
     """Bearer-Token für DATEV: --token-file hat Vorrang vor EAH_DATEV_TOKEN.
 
@@ -781,7 +834,7 @@ def _datev_token(args) -> str | None:
 
 
 def _cmd_watch(args) -> int:
-    from .imapwatch import MailConfig, watch
+    from .imapwatch import DEFAULT_MAX_ATTACHMENT_MB, DEFAULT_SOCKET_TIMEOUT_S, MailConfig, watch
 
     host = args.imap_host or os.environ.get("EAH_IMAP_HOST")
     user = args.imap_user or os.environ.get("EAH_IMAP_USER")
@@ -806,6 +859,30 @@ def _cmd_watch(args) -> int:
         return 2
 
     no_tls = args.imap_no_tls or _env_flag("EAH_IMAP_NO_TLS")
+    socket_timeout = (
+        args.imap_socket_timeout if args.imap_socket_timeout is not None
+        else _env_float("EAH_IMAP_SOCKET_TIMEOUT")
+    )
+    if socket_timeout is None:
+        socket_timeout = DEFAULT_SOCKET_TIMEOUT_S
+    max_attachment_mb = (
+        args.imap_max_attachment_mb if args.imap_max_attachment_mb is not None
+        else _env_float("EAH_IMAP_MAX_ATTACHMENT_MB")
+    )
+    if max_attachment_mb is None:
+        max_attachment_mb = DEFAULT_MAX_ATTACHMENT_MB
+    if socket_timeout <= 0:
+        print(
+            f"FEHLER: --imap-socket-timeout/EAH_IMAP_SOCKET_TIMEOUT muss positiv sein "
+            f"(erhalten: {socket_timeout})."
+        )
+        return 2
+    if max_attachment_mb <= 0:
+        print(
+            f"FEHLER: --imap-max-attachment-mb/EAH_IMAP_MAX_ATTACHMENT_MB muss positiv sein "
+            f"(erhalten: {max_attachment_mb})."
+        )
+        return 2
     cfg = MailConfig(
         host=host,
         user=user,
@@ -814,6 +891,8 @@ def _cmd_watch(args) -> int:
         folder=args.imap_folder or os.environ.get("EAH_IMAP_FOLDER") or "INBOX",
         use_tls=not no_tls,
         interval=args.imap_interval or _env_int("EAH_IMAP_INTERVAL") or 300,
+        socket_timeout=socket_timeout,
+        max_attachment_mb=max_attachment_mb,
     )
 
     root, rc = _resolve_root(args)

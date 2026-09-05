@@ -8,6 +8,7 @@ Schnittstelle wie imapwatch.MailClient) — getestet werden Anhangs-Extraktion
 from __future__ import annotations
 
 import contextlib
+import imaplib
 import io
 from email.message import EmailMessage
 from pathlib import Path
@@ -57,25 +58,93 @@ class TestExtractInvoiceParts:
             ("application", "pdf", b"%PDF-1.7 fake", "beleg.pdf"),
             ("image", "png", png, "logo.png"),
         )
-        parts = extract_invoice_parts(msg)
+        parts, skipped = extract_invoice_parts(msg)
         assert [n for n, _ in parts] == ["rechnung.xml", "beleg.pdf"]
         assert parts[0][1] == VALID_XML.read_bytes()
+        assert skipped == []
 
     def test_octet_stream_with_xml_suffix(self):
         msg = _mail(("application", "octet-stream", VALID_XML.read_bytes(), "x.xml"))
-        assert [n for n, _ in extract_invoice_parts(msg)] == ["x.xml"]
+        parts, skipped = extract_invoice_parts(msg)
+        assert [n for n, _ in parts] == ["x.xml"]
+        assert skipped == []
 
     def test_duplicate_filenames_made_unique(self):
         msg = _mail(
             ("application", "xml", VALID_XML.read_bytes(), "r.xml"),
             ("application", "xml", VALID_XML.read_bytes(), "r.xml"),
         )
-        assert [n for n, _ in extract_invoice_parts(msg)] == ["r.xml", "r-2.xml"]
+        parts, _skipped = extract_invoice_parts(msg)
+        assert [n for n, _ in parts] == ["r.xml", "r-2.xml"]
 
     def test_no_attachments(self):
         msg = EmailMessage()
         msg.set_content("nur Text, kein Anhang")
-        assert extract_invoice_parts(msg) == []
+        assert extract_invoice_parts(msg) == ([], [])
+
+
+# --- Anhangs-Größenlimit (RAM-Schutz vor dem Dekodieren) --------------------
+
+_MB = 1024 * 1024
+
+
+class TestAttachmentSizeLimit:
+    def test_defaults_match_api_body_limit_convention(self):
+        from einvoice_archive_hub.imapwatch import DEFAULT_MAX_ATTACHMENT_MB
+
+        assert DEFAULT_MAX_ATTACHMENT_MB == 25.0
+        assert MailConfig(host="h", user="u", password="p").max_attachment_mb == 25.0
+        assert MailConfig(host="h", user="u", password="p").socket_timeout == 60.0
+
+    def test_oversized_xml_skipped_with_reason_not_decoded(self):
+        big = b"<r/>" + b" " * (int(1.5 * _MB))  # ~1,5 MB, Limit 1 MB
+        msg = _mail(("application", "xml", big, "gross.xml"))
+        parts, skipped = extract_invoice_parts(msg, max_mb=1)
+        assert parts == []
+        assert len(skipped) == 1
+        assert skipped[0]["filename"] == "gross.xml"
+        assert skipped[0]["status"] == "skipped"
+        assert "Limit" in skipped[0]["detail"] and "MB" in skipped[0]["detail"]
+
+    def test_attachment_within_limit_is_extracted(self):
+        msg = _mail(("application", "xml", VALID_XML.read_bytes(), "ok.xml"))
+        parts, skipped = extract_invoice_parts(msg, max_mb=25)
+        assert [n for n, _ in parts] == ["ok.xml"] and skipped == []
+
+    def test_limit_disabled_with_none(self):
+        big = b"<r/>" + b" " * (int(1.5 * _MB))
+        msg = _mail(("application", "xml", big, "gross.xml"))
+        parts, skipped = extract_invoice_parts(msg, max_mb=None)
+        assert [n for n, _ in parts] == ["gross.xml"] and skipped == []
+
+    def test_poll_counts_oversized_skip_and_still_marks_seen(self, tmp_path):
+        """Übersprungener Anhang zählt wie ein skipped-Grund; Mail gilt als bearbeitet."""
+        big = b"<r/>" + b" " * (int(1.5 * _MB))
+        msg = _mail(("application", "xml", big, "gross.xml"))
+        cfg = MailConfig(host="imap.example", user="a@b", password="x", max_attachment_mb=1)
+        client = FakeClient({b"5": msg})
+        s = poll_once(cfg, tmp_path, client=client)
+        assert s.skipped == 1 and s.archived == 0 and not s.errors
+        assert client.marked == [b"5"]
+        assert ArchiveStore(tmp_path).list_entries() == []
+
+    def test_poll_with_only_oversized_attachment_has_no_index_read(self, tmp_path, monkeypatch):
+        """Kein Ingest ⇒ keine known_shas-Lesung (lazy pro Zyklus)."""
+        import einvoice_archive_hub.gobd as gobd
+
+        calls: list[int] = []
+
+        class CountingStore(ArchiveStore):
+            def list_entries(self):
+                calls.append(1)
+                return []
+
+        monkeypatch.setattr(gobd, "ArchiveStore", CountingStore)
+        big = b"<r/>" + b" " * (int(1.5 * _MB))
+        msg = _mail(("application", "xml", big, "gross.xml"))
+        cfg = MailConfig(host="imap.example", user="a@b", password="x", max_attachment_mb=1)
+        s = poll_once(cfg, tmp_path, client=FakeClient({b"5": msg}))
+        assert s.skipped == 1 and calls == []
 
 
 # --- Ingest-Semantik (identisch zu 'eah archive put') -----------------------
@@ -115,6 +184,68 @@ class TestIngestParts:
             ("rechnung.xml", VALID_XML.read_bytes()),
         ])
         assert [r["status"] for r in results] == ["skipped", "ok"]
+
+
+# --- known_shas: einmal pro Poll-Zyklus statt pro Mail ----------------------
+
+class TestKnownShasOncePerCycle:
+    @staticmethod
+    def _counting_store(monkeypatch) -> list[int]:
+        """ArchiveStore-Stub mit list_entries-Zähler (gobd-Import passiert
+        zur Laufzeit in imapwatch, daher Patch am gobd-Modul wirksam)."""
+        import hashlib
+        from types import SimpleNamespace
+
+        import einvoice_archive_hub.gobd as gobd
+
+        calls: list[int] = []
+
+        class CountingStore:
+            def __init__(self, root):
+                pass
+
+            def list_entries(self):
+                calls.append(1)
+                return []
+
+            def store(self, xml_bytes, validation_result, **kw):
+                sha = hashlib.sha256(xml_bytes).hexdigest()
+                return SimpleNamespace(sha256=sha, doc_id=sha[:16], valid=True)
+
+        monkeypatch.setattr(gobd, "ArchiveStore", CountingStore)
+        return calls
+
+    def test_loaded_once_for_two_mails(self, tmp_path, monkeypatch):
+        """2 Mails mit je Anhang → genau EINE Index-Lesung (O(N) statt O(N·M))."""
+        calls = self._counting_store(monkeypatch)
+        s = poll_once(CFG, tmp_path, client=FakeClient({b"1": _xml_msg(), b"2": _xml_msg()}))
+        assert s.archived == 2 and not s.errors
+        assert len(calls) == 1
+
+    def test_not_loaded_without_attachable_mails(self, tmp_path, monkeypatch):
+        calls = self._counting_store(monkeypatch)
+        plain = EmailMessage()
+        plain.set_content("keine anhänge")
+        s = poll_once(CFG, tmp_path, client=FakeClient({b"1": plain}))
+        assert s.archived == 0 and len(calls) == 0
+
+    def test_ingest_parts_updates_shared_set_in_place(self, tmp_path):
+        """Geteilte known_shas-Menge wird live aktualisiert (poll_once-Vertrag)."""
+        known: set[str] = set()
+        ingest_parts(tmp_path, [("rechnung.xml", VALID_XML.read_bytes())], known_shas=known)
+        assert len(known) == 1
+
+    def test_same_attachment_in_two_mails_single_webhook(self, tmp_path, monkeypatch):
+        """Geteilte Live-Menge: identischer Anhang in einer Runde → nur 1 Webhook."""
+        dispatched: list[str] = []
+
+        def fake_dispatch(root, entry, **kw):
+            dispatched.append(entry.sha256)
+            return []
+
+        monkeypatch.setattr("einvoice_archive_hub.webhooks.dispatch", fake_dispatch)
+        poll_once(CFG, tmp_path, client=FakeClient({b"1": _xml_msg(), b"2": _xml_msg()}))
+        assert len(dispatched) == 1
 
 
 # --- Poll-Orchestrierung (Fake-IMAP) ----------------------------------------
@@ -207,6 +338,55 @@ class TestWatch:
 
         monkeypatch.setattr(imapwatch, "MailClient", Dead)
         # once=True: Fehler → Exit 1, kein Raise
+        assert watch(CFG, tmp_path, once=True) == 1
+
+
+# --- Socket-Timeout (Black-Hole-Schutz, seit Python 3.9 an imaplib) ---------
+
+class TestSocketTimeout:
+    @staticmethod
+    def _recording_ctor(record: dict, name: str):
+        class Fake:
+            def __init__(self, host, port, timeout=None):
+                record.update(host=host, port=port, timeout=timeout)
+
+            def login(self, user, password):
+                pass
+
+        Fake.__name__ = name
+        return Fake
+
+    def test_timeout_passed_to_imap4_ssl(self, monkeypatch):
+        record: dict = {}
+        monkeypatch.setattr(imaplib, "IMAP4_SSL", self._recording_ctor(record, "IMAP4_SSL"))
+        client = imapwatch.MailClient(
+            MailConfig(host="imap.example", user="u", password="p", socket_timeout=12.5)
+        )
+        client.connect()
+        assert record == {"host": "imap.example", "port": 993, "timeout": 12.5}
+
+    def test_timeout_passed_to_imap4_without_tls(self, monkeypatch):
+        record: dict = {}
+        monkeypatch.setattr(imaplib, "IMAP4", self._recording_ctor(record, "IMAP4"))
+        client = imapwatch.MailClient(
+            MailConfig(host="imap.example", user="u", password="p", port=143, use_tls=False, socket_timeout=7)
+        )
+        client.connect()
+        assert record == {"host": "imap.example", "port": 143, "timeout": 7}
+
+    def test_default_timeout_is_60(self, monkeypatch):
+        record: dict = {}
+        monkeypatch.setattr(imaplib, "IMAP4_SSL", self._recording_ctor(record, "IMAP4_SSL"))
+        imapwatch.MailClient(MailConfig(host="h", user="u", password="p")).connect()
+        assert record["timeout"] == 60.0
+
+    def test_connect_timeout_is_normal_fail_open_poll_error(self, tmp_path, monkeypatch):
+        """Black-Hole-TCP: Timeout beim Verbinden → Alert-Exit, kein Crash/Hang."""
+
+        def black_hole(host, port, timeout=None):
+            raise TimeoutError("connect timeout")
+
+        monkeypatch.setattr(imaplib, "IMAP4_SSL", black_hole)
         assert watch(CFG, tmp_path, once=True) == 1
 
 
@@ -306,3 +486,55 @@ class TestCliWatch:
         rc2, out = _run(["watch", "--root", str(tmp_path), "--tenant", "b", "--once"])
         assert rc1 == 0
         assert rc2 == 2 and "LIZENZ-LIMIT" in out
+
+    def test_socket_timeout_and_attachment_limit_flags_reach_config(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("EAH_IMAP_HOST", "imap.example")
+        monkeypatch.setenv("EAH_IMAP_USER", "archiv@example")
+        monkeypatch.setenv("EAH_IMAP_PASSWORD", "geheim")
+        seen: dict = {}
+
+        class Recording(FakeClient):
+            def __init__(self, cfg):
+                super().__init__({})
+                seen["socket_timeout"] = cfg.socket_timeout
+                seen["max_attachment_mb"] = cfg.max_attachment_mb
+
+        monkeypatch.setattr(imapwatch, "MailClient", Recording)
+        rc, _ = _run([
+            "watch", "--root", str(tmp_path), "--once",
+            "--imap-socket-timeout", "5", "--imap-max-attachment-mb", "3",
+        ])
+        assert rc == 0
+        assert seen == {"socket_timeout": 5.0, "max_attachment_mb": 3.0}
+
+    def test_socket_timeout_env_used_and_invalid_env_falls_back(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("EAH_IMAP_HOST", "imap.example")
+        monkeypatch.setenv("EAH_IMAP_USER", "archiv@example")
+        monkeypatch.setenv("EAH_IMAP_PASSWORD", "geheim")
+        seen: dict = {}
+
+        class Recording(FakeClient):
+            def __init__(self, cfg):
+                super().__init__({})
+                seen["socket_timeout"] = cfg.socket_timeout
+                seen["max_attachment_mb"] = cfg.max_attachment_mb
+
+        monkeypatch.setattr(imapwatch, "MailClient", Recording)
+        monkeypatch.setenv("EAH_IMAP_SOCKET_TIMEOUT", "21")
+        monkeypatch.setenv("EAH_IMAP_MAX_ATTACHMENT_MB", "keine-zahl")
+        rc, out = _run(["watch", "--root", str(tmp_path), "--once"])
+        assert rc == 0
+        assert seen == {"socket_timeout": 21.0, "max_attachment_mb": 25.0}
+        assert "keine Zahl" in out
+
+    def test_nonpositive_socket_timeout_rejected_before_connect(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("EAH_IMAP_HOST", "imap.example")
+        monkeypatch.setenv("EAH_IMAP_USER", "archiv@example")
+        monkeypatch.setenv("EAH_IMAP_PASSWORD", "geheim")
+        monkeypatch.setenv("EAH_IMAP_SOCKET_TIMEOUT", "0")
+        rc, out = _run(["watch", "--root", str(tmp_path), "--once"])
+        assert rc == 2
+        assert "positiv" in out
+        monkeypatch.setenv("EAH_IMAP_MAX_ATTACHMENT_MB", "-2")
+        rc2, out2 = _run(["watch", "--root", str(tmp_path), "--once"])
+        assert rc2 == 2 and "positiv" in out2

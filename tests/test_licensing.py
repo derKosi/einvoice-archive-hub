@@ -17,17 +17,21 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import threading
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from einvoice_archive_hub.cli import main
+from einvoice_archive_hub import licensing
+from einvoice_archive_hub.cli import _claim_new_tenant_dir, _tenant_license_gate, main
 from einvoice_archive_hub.licensing import (
     EVALUATION_MAX_TENANTS,
     LicenseError,
     check_new_tenant_allowed,
+    check_new_tenant_claimed,
     count_tenants,
     find_license,
     verify_license_bytes,
@@ -95,6 +99,22 @@ class TestVerifyLicenseBytes:
     def test_max_tenants_must_be_int_or_null(self, with_test_key):
         with pytest.raises(LicenseError):
             verify_license_bytes(make_license_text(with_test_key, max_tenants="3").encode("utf-8"))
+
+    def test_max_tenants_bool_rejected(self, with_test_key):
+        """bool ist int-Subklasse — True würde still als Limit 1 zählen; klarer Fehler."""
+        with pytest.raises(LicenseError) as exc:
+            verify_license_bytes(make_license_text(with_test_key, max_tenants=True).encode("utf-8"))
+        assert "nicht-negative Ganzzahl" in str(exc.value)
+
+    def test_max_tenants_negative_rejected(self, with_test_key):
+        with pytest.raises(LicenseError) as exc:
+            verify_license_bytes(make_license_text(with_test_key, max_tenants=-2).encode("utf-8"))
+        assert "nicht-negative Ganzzahl" in str(exc.value)
+
+    def test_max_tenants_zero_is_valid_but_blocks_new(self, with_test_key):
+        """0 ist ein gültiges (hartes) Limit: keine Neuanlage, Bestand unberührt."""
+        lic = verify_license_bytes(make_license_text(with_test_key, max_tenants=0).encode("utf-8"))
+        assert "LIZENZ-LIMIT" in lic.check_new_tenant(0)
 
     def test_garbage_and_empty_rejected(self, with_test_key):
         with pytest.raises(LicenseError):
@@ -304,6 +324,135 @@ class TestTenantLimit:
         assert _run(["archive", "--root", str(tmp_path), "put", str(VALID_XML)])[0] == 0
         monkeypatch.setenv("EAH_TENANT", "mandant-b")
         rc, out = _run(["archive", "--root", str(tmp_path), "put", str(VALID_XML)])
+        assert rc == 2 and "LIZENZ-LIMIT" in out
+
+    def test_limit_reached_leaves_no_partial_tenant_dir(self, tmp_path):
+        """Abgewiesene Neuanlage: kein Teil-Schreiben, der geclaimte Ordner wird zurückgerollt."""
+        assert _put(tmp_path, "a") == 0
+        rc, out = _run(["archive", "--root", str(tmp_path), "--tenant", "b", "put", str(VALID_XML)])
+        assert rc == 2 and "LIZENZ-LIMIT" in out
+        assert not (tmp_path / "tenants" / "b").exists()
+        # Bestandsmandant unberührt:
+        assert count_tenants(tmp_path) == 1
+
+
+# --- TOCTOU-Gate: exklusiver Claim statt is_dir()-Check ---------------------
+
+class TestTenantClaimGate:
+    @staticmethod
+    def _gate_args(root: Path, tenant: str):
+        return SimpleNamespace(op="put", tenant=tenant, root=str(root))
+
+    @staticmethod
+    def _race(fn_a, fn_b) -> list:
+        """Lässt zwei Workers hinter einer Barriere starten (echtes Race-Fenster)."""
+        barrier = threading.Barrier(2)
+        results: list = []
+
+        def run(fn):
+            barrier.wait()
+            results.append(fn())
+
+        threads = [threading.Thread(target=run, args=(fn,)) for fn in (fn_a, fn_b)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return results
+
+    def test_claim_same_name_exactly_one_wins(self, tmp_path):
+        results = self._race(
+            lambda: _claim_new_tenant_dir(tmp_path, "m1"),
+            lambda: _claim_new_tenant_dir(tmp_path, "m1"),
+        )
+        assert sorted(results) == [False, True]
+        assert count_tenants(tmp_path) == 1
+
+    def test_gate_race_same_new_tenant_within_limit(self, tmp_path, monkeypatch):
+        """Beide Threads legen denselben NEUEN Mandanten an: genau eine
+        Neuanlage (os.mkdir entscheidet), Limit (Evaluation 1) nicht
+        überschritten, beide dürfen in denselben Mandanten schreiben."""
+        monkeypatch.delenv("EAH_TENANT", raising=False)
+        monkeypatch.delenv("EAH_LICENSE", raising=False)
+        results = self._race(
+            lambda: _tenant_license_gate(self._gate_args(tmp_path, "m1")),
+            lambda: _tenant_license_gate(self._gate_args(tmp_path, "m1")),
+        )
+        assert results == [0, 0]
+        assert count_tenants(tmp_path) == 1
+
+    def test_gate_race_different_names_at_limit_rolls_back(self, tmp_path, monkeypatch):
+        """Limit erreicht, zwei VERSCHIEDENE Namen racen: beide Neuanlagen
+        scheitern mit Exit 2, geclaimte Ordner werden best-effort entfernt
+        (kein Halber bleibt, Limit wird nicht überschritten)."""
+        monkeypatch.delenv("EAH_TENANT", raising=False)
+        monkeypatch.delenv("EAH_LICENSE", raising=False)
+        (tmp_path / "tenants" / "voll").mkdir(parents=True)
+        results = self._race(
+            lambda: _tenant_license_gate(self._gate_args(tmp_path, "x")),
+            lambda: _tenant_license_gate(self._gate_args(tmp_path, "y")),
+        )
+        assert results == [2, 2]
+        assert count_tenants(tmp_path) == 1
+        assert not (tmp_path / "tenants" / "x").exists()
+        assert not (tmp_path / "tenants" / "y").exists()
+
+    def test_fresh_claim_does_not_consume_budget(self, tmp_path, monkeypatch):
+        """Erste Neuanlage: nur der frische Claim existiert — der Abzug macht
+        sie erlaubt (ohne Abzug würde count=1 das Evaluationslimit 1 fälschlich
+        sprengen)."""
+        monkeypatch.delenv("EAH_LICENSE", raising=False)
+        (tmp_path / "tenants" / "neu").mkdir(parents=True)  # simuliert den frischen Claim
+        assert check_new_tenant_claimed(tmp_path, None) is None
+
+    def test_claimed_check_respects_reached_limit(self, tmp_path, monkeypatch):
+        """Bestand hat das Limit erreicht: der frisch geclaimte Ordner wird
+        abgezogen, die Prüfung weist die Neuanlage ab."""
+        monkeypatch.delenv("EAH_LICENSE", raising=False)
+        (tmp_path / "tenants" / "bestand").mkdir(parents=True)  # Evaluationslimit 1 erreicht
+        (tmp_path / "tenants" / "neu").mkdir()  # frischer Claim
+        assert "LIZENZ-LIMIT" in check_new_tenant_claimed(tmp_path, None)
+
+# --- Unparsbares expires_at: Zustand 'unbekannt', fail-open -----------------
+
+class TestUnparsableExpiry:
+    def test_status_unknown_warns_once_and_stays_fail_open(self, with_test_key, monkeypatch, capsys):
+        monkeypatch.setattr(licensing, "_EXPIRY_UNKNOWN_WARNED", False)
+        lic = verify_license_bytes(
+            make_license_text(with_test_key, expires_at="31.02.2027").encode("utf-8")
+        )
+        assert lic.expiry_state == "unbekannt"
+        assert lic.status == "unbekannt"
+        assert lic.expired is False  # nicht härter: zählt NICHT als abgelaufen
+        assert lic.effective_max_tenants == 3  # Limit-Verhalten unverändert
+        err = capsys.readouterr().err
+        assert "unbekannt" in err and "EAH-TEST0001" in err
+        # Einmal-Warnung: erneutes Laden warnt nicht erneut (Dauerbetrieb).
+        verify_license_bytes(
+            make_license_text(with_test_key, expires_at="31.02.2027").encode("utf-8")
+        )
+        assert capsys.readouterr().err == ""
+
+    def test_perpetual_and_valid_dates_stay_untouched(self, with_test_key, capsys):
+        lic = verify_license_bytes(make_license_text(with_test_key).encode("utf-8"))
+        assert lic.expiry_state == "ok" and capsys.readouterr().err == ""
+        lic = verify_license_bytes(
+            make_license_text(with_test_key, expires_at=None).encode("utf-8")
+        )
+        assert lic.expiry_state == "ok" and capsys.readouterr().err == ""
+
+    def test_gate_unchanged_with_unknown_expiry(self, tmp_path, with_test_key, monkeypatch):
+        """Lizenz mit unparsbarem Ablaufdatum begrenzt Neuanlagen wie eine ok-Lizenz."""
+        monkeypatch.setattr(licensing, "_EXPIRY_UNKNOWN_WARNED", False)
+        lic_file = tmp_path / "lizenz.txt"
+        lic_file.write_text(
+            make_license_text(with_test_key, max_tenants=2, expires_at="31.02.2027"),
+            encoding="utf-8",
+        )
+        _run(["license", "--root", str(tmp_path), "install", str(lic_file)])
+        assert _put(tmp_path, "a") == 0
+        assert _put(tmp_path, "b") == 0
+        rc, out = _run(["archive", "--root", str(tmp_path), "--tenant", "c", "put", str(VALID_XML)])
         assert rc == 2 and "LIZENZ-LIMIT" in out
 
 

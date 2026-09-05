@@ -19,12 +19,40 @@ wege). Die Lizenz steuert:
 Bestehende Mandanten-Archive bleiben nach Ablauf/Limit vollständig nutzbar —
 begrenzt wird ausschließlich die **Neuanlage** weiterer Mandanten
 (`eah archive put --tenant …`, Exit 2 mit klarer Meldung). `/healthz`
-meldet den Lizenzstatus als `license: ok | expired | none` (ohne PII).
+meldet den Lizenzstatus als `license: ok | expired | unbekannt | none`
+(ohne PII; `unbekannt` = `expires_at` ist kein gültiges ISO-Datum —
+fail-open, Betrieb und Mandanten-Limit laufen unverändert weiter, beim
+Laden wird einmalig eine stderr-Warnung ausgegeben).
 
 Damit ist die Lizenz ein **Honesty-/Support-Gate** (Docker-Image, Support,
 Update-Anspruch, OEM-Rechte per Vertrag), kein technischer Archiv-Lock.
 Das ist gewollt: Die Compliance-Beweiskette (Hash-Chain, append-only) darf
 nie an einer Lizenzprüfung scheitern.
+
+## Limitierungen des Mandanten-Limits (bewusst weiche Umsatzsteuerung)
+
+Das Mandanten-Limit ist eine **weiche Umsatzsteuerung, keine Sicherheits-
+grenze** — wie im Design vorgesehen (nicht-brickend geht vor). Technisch
+wird die Neuanlage als exklusiver Verzeichnis-Claim realisiert: Das Gate
+legt `tenants/<Name>` atomar per `os.mkdir` an (FileExistsError =
+Bestandsmandant → nie begrenzt); nur der Anleger prüft das Limit gegen die
+Bestandsmenge vor seinem Claim. Daraus folgen die Grenzen:
+
+- **Verzeichnis-Bypass**: Wer Dateisystem-Zugriff auf das Archiv-Root hat,
+  kann `tenants/<Name>` manuell anlegen (z. B. `mkdir -p`). Der Ordner zählt
+  dann als Bestandsmandant und umgeht das Limit. Schutz ausschließlich per
+  Betriebsumgebung (Dateisystem-Rechte, Compose-User) — nicht per Lizenz.
+- **Dateisystem-Semantik statt zentralem Lock**: Der Claim linearisiert die
+  Neuanlage ohne globale Sperre. Rest-Risiko im Mikrosekunden-Fenster:
+  Racen zwei Prozesse um *denselben* Namen, während das Limit bereits
+  erreicht ist, kann der Verlierer (FileExistsError → "Bestandsmandant")
+  den kurzzeitig existierenden Ordner des Siegers beschreiben, bevor der
+  Rollback greift — Worst Case ein Mandant über Limit, nie Datenverlust.
+  Racen um *verschiedene* Namen am Limit scheitern ggf. alle (sichere
+  Richtung: nichts überschreitet das Limit, Rollback ist sauber).
+- **Nicht brickend by design**: Das Limit trifft nur die Neuanlage; fehlende
+  Lizenz, Ablauf oder 'unbekannt'-Status blockieren Lese-/Schreibzugriff
+  niemals (GoBD-Verfügbarkeit).
 
 ## Lizenzdatei
 

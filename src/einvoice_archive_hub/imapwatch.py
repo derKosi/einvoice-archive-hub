@@ -10,7 +10,12 @@ Design (bewusst konservativ, wie webhooks stdlib-only über imaplib/email):
 - **Anhänge**: XML- und PDF-Anhänge laufen durch denselben Pfad wie
   `eah archive put` (ZUGFeRD-Extraktion, KoSIT-Pipeline, append-only
   Store, Webhooks). Invalide Belege werden archiviert und im Log
-  ausgewiesen — identische Semantik, kein Stillstand.
+  ausgewiesen — identische Semantik, kein Stillstand. Überlyße Anhänge
+  (Default-Grenze wie das API-Body-Limit) werden VOR dem Dekodieren
+  übersprungen und im Log ausgewiesen.
+- **Socket-Timeout**: Verbindungs-/Lese-Timeouts (Default 60 s) machen
+  Black-Hole-TCP unmöglich; ein Timeout ist ein normaler Poll-Fehler
+  im Fail-open-Pfad (Log + nächster Poll), kein Crash.
 - **Fail-open**: Netz-/IMAP-Fehler beenden den Dauerbetrieb nicht
   (Log + nächster Poll); keine Anhänge ⇒ Mail gilt als bearbeitet.
 
@@ -34,6 +39,15 @@ MIN_POLL_INTERVAL_S = 10
 _XML_TYPES = ("application/xml", "text/xml")
 _PDF_TYPE = "application/pdf"
 
+# Socket-Timeout für IMAP-Verbindung/Operationen (seit Python 3.9 an beide
+# Konstruktoren durchreichbar). Ohne Timeout hängt Black-Hole-TCP (verlorene
+# Pakete, tote NAT-Verbindungen) den Dauerbetrieb endlos auf.
+DEFAULT_SOCKET_TIMEOUT_S = 60.0
+
+# Anhangs-Größenlimit in MB — bewusst wie das API-Body-Limit (MAX_BODY_BYTES
+# = 25 MB in webui.py). Größere Anhänge werden vor dem Dekodieren übersprungen.
+DEFAULT_MAX_ATTACHMENT_MB = 25.0
+
 
 @dataclass
 class MailConfig:
@@ -47,23 +61,59 @@ class MailConfig:
     use_tls: bool = True
     mark_seen: bool = True
     interval: int = 300
+    # Sekunden bis Socket-Timeout (IMAP-Konstruktor-Parameter, Default 60).
+    socket_timeout: float = DEFAULT_SOCKET_TIMEOUT_S
+    # Max. Anhangsgröße in MB; None = unbegrenzt (Tests/Integration).
+    max_attachment_mb: float | None = DEFAULT_MAX_ATTACHMENT_MB
 
 
-def extract_invoice_parts(msg: Message) -> list[tuple[str, bytes]]:
+def _decoded_size_estimate(part: Message) -> int | None:
+    """Größe des dekodierten Anhangs schätzen, OHNE ihn zu dekodieren.
+
+    Robuste Variante gegenüber den Alternativen: Der per-Mime-Part
+    üblicherweise fehlende/vertrauenswürdige Content-Length-Header ist als
+    Basis ungeeignet, und ein Größencheck erst NACH get_payload(decode=True)
+    hätte den Body bereits komplett in den RAM verdoppelt — zu spät zum
+    Sparen. Schätzung aus dem rohen (bereits im Speicher liegenden)
+    Encoded-Payload: Base64 ⇒ len * 3/4 (Whitespace-Zeilenumbrüche machen
+    die Schätzung leicht zu GROSS — konservativ), alle übrigen Encodings
+    (7bit/8bit/quoted-printable/binary) dekodieren auf höchstens die
+    Encoded-Länge. Liefert None, wenn kein String-Payload vorliegt (dann
+    greift der Check nicht — das Limit ist ein RAM-Schutz, kein Sicherheits-
+    feature).
+    """
+    raw = part.get_payload(decode=False)
+    if not isinstance(raw, str):
+        return None
+    cte = (part.get("Content-Transfer-Encoding") or "").strip().lower()
+    if cte == "base64":
+        return len(raw) * 3 // 4
+    return len(raw)
+
+
+def extract_invoice_parts(
+    msg: Message, max_mb: float | None = DEFAULT_MAX_ATTACHMENT_MB
+) -> tuple[list[tuple[str, bytes]], list[dict]]:
     """XML-/PDF-Anhänge einer Mail als (dateiname, bytes); Rest ignoriert.
+
+    Rückgabe: (parts, skipped). parts enthält die archivierbaren Anhänge,
+    skipped Status-Dicts ``{"filename", "status": "skipped", "detail"}``
+    für Anhänge über dem Größenlimit (gleiche Ergebnis-Form wie die
+    skipped-Gründe aus ingest_parts, damit poll_once sie einheitlich
+    zählt/loggt). Überlyße Anhänge werden VOR get_payload(decode=True)
+    erkannt (siehe _decoded_size_estimate) und nicht dekodiert; max_mb=None
+    schaltet das Limit ab.
 
     Der Content-Type ODER der Dateisuffix entscheidet ( viele Fachsoftware
     schickt .xml als application/octet-stream ). Doppelte Dateinamen werden
     mit Suffix eindeutig gemacht (rechnung.xml, rechnung-2.xml), damit der
     Store keine Namen kollidieren lässt.
     """
-    out: list[tuple[str, bytes]] = []
+    parts: list[tuple[str, bytes]] = []
+    skipped: list[dict] = []
     used: set[str] = set()
     for part in msg.walk():
         if part.is_multipart():
-            continue
-        payload = part.get_payload(decode=True)
-        if not isinstance(payload, (bytes, bytearray)) or not payload:
             continue
         fname = (part.get_filename() or "").strip()
         ctype = (part.get_content_type() or "").lower()
@@ -72,6 +122,20 @@ def extract_invoice_parts(msg: Message) -> list[tuple[str, bytes]]:
         if not (is_xml or is_pdf):
             continue
         name = fname or ("anhang.xml" if is_xml else "anhang.pdf")
+        if max_mb is not None:
+            est = _decoded_size_estimate(part)
+            if est is not None and est > int(max_mb * 1024 * 1024):
+                skipped.append({
+                    "filename": name, "status": "skipped",
+                    "detail": (
+                        f"Anhang über Limit (~{est / 1024 / 1024:.1f} MB > "
+                        f"{max_mb:g} MB) — nicht dekodiert (RAM-Schutz)"
+                    ),
+                })
+                continue
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, (bytes, bytearray)) or not payload:
+            continue
         stem, dot, suffix = name.rpartition(".")
         candidate = name
         n = 2
@@ -79,11 +143,20 @@ def extract_invoice_parts(msg: Message) -> list[tuple[str, bytes]]:
             candidate = f"{stem or name}-{n}.{suffix or 'bin'}"
             n += 1
         used.add(candidate.lower())
-        out.append((candidate, payload))
-    return out
+        parts.append((candidate, payload))
+    return parts, skipped
 
 
-def ingest_parts(root: Path, parts: list[tuple[str, bytes]]) -> list[dict]:
+def _load_known_shas(root: Path) -> set[str]:
+    """SHA-256 aller archivierten Einträge (eine Index-Lesung)."""
+    from .gobd import ArchiveStore
+
+    return {e.sha256 for e in ArchiveStore(root).list_entries()}
+
+
+def ingest_parts(
+    root: Path, parts: list[tuple[str, bytes]], known_shas: set[str] | None = None
+) -> list[dict]:
     """Anhänge archivieren — gleiche Semantik wie `eah archive put`.
 
     - PDF → ZUGFeRD-XML extrahieren, PDF als Leseträger persistieren
@@ -91,6 +164,14 @@ def ingest_parts(root: Path, parts: list[tuple[str, bytes]]) -> list[dict]:
     - Webhooks nur für echte Neuzugänge (Idempotenz, wie CLI put)
     - Einzelanhang-Fehler (z. B. Attachment ist gar kein XML) werden als
       Ergebnis ausgewiesen und brechen den Lauf nicht ab.
+
+    known_shas: optionale, VOR der Runde geladene Menge der bereits
+    archivierten SHA-256 (O(1) statt Index-Lesung je Mail — poll_once lädt
+    sie EINMAL pro Poll-Zyklus und teilt sie über alle Mails). Die Menge
+    wird in-place aktualisiert (live-Menge): frisch archivierte SHAs landen
+    darin, damit Duplikate innerhalb derselben Runde keinen zweiten
+    Webhook auslösen. None ⇒ die Menge wird hier selbst geladen (direkte
+    Nutzung ohne poll_once, z. B. Tests).
     """
     from .engine import ValidationEngine
     from .gobd import ArchiveStore
@@ -106,7 +187,8 @@ def ingest_parts(root: Path, parts: list[tuple[str, bytes]]) -> list[dict]:
     except FileNotFoundError:
         renderer = None
 
-    known_shas = {e.sha256 for e in store.list_entries()}
+    if known_shas is None:
+        known_shas = _load_known_shas(root)
     results: list[dict] = []
     for name, data in parts:
         pdf_bytes = None
@@ -133,7 +215,9 @@ def ingest_parts(root: Path, parts: list[tuple[str, bytes]]) -> list[dict]:
             render_view=renderer is not None, engine=renderer,
             pdf_bytes=pdf_bytes, pdf_filename=name if pdf_bytes else None,
         )
-        wh = dispatch_webhooks(root, entry) if entry.sha256 not in known_shas else []
+        is_new = entry.sha256 not in known_shas
+        wh = dispatch_webhooks(root, entry) if is_new else []
+        known_shas.add(entry.sha256)
         for w in wh:
             if w["status"] != "ok":
                 print(f"webhook FEHLER {w['url']}: {w['detail']}", file=sys.stderr)
@@ -167,10 +251,13 @@ class MailClient:
         self._c: imaplib.IMAP4 | None = None
 
     def connect(self) -> None:
+        # Socket-Timeout gegen Black-Hole-TCP (seit Python 3.9 an beide
+        # Konstruktoren); Timeout-Fehler sind normale Poll-Fehler (fail-open).
+        timeout = self.cfg.socket_timeout
         if self.cfg.use_tls:
-            self._c = imaplib.IMAP4_SSL(self.cfg.host, self.cfg.port)
+            self._c = imaplib.IMAP4_SSL(self.cfg.host, self.cfg.port, timeout=timeout)
         else:
-            self._c = imaplib.IMAP4(self.cfg.host, self.cfg.port)
+            self._c = imaplib.IMAP4(self.cfg.host, self.cfg.port, timeout=timeout)
         self._c.login(self.cfg.user, self.cfg.password)
 
     def select(self) -> None:
@@ -228,6 +315,10 @@ def poll_once(cfg: MailConfig, root: str | Path, client: MailClient | None = Non
     summary = PollSummary()
     try:
         client.select()
+        # known_shas EINMAL pro Poll-Zyklus laden und an alle Mails der Runde
+        # teilen (O(N) statt O(N·M) Index-Lesungen); lazy — Mails ohne
+        # anhängige Rechnungs-Anhänge verursachen keine Lesung.
+        known_shas: set[str] | None = None
         for uid in client.unseen_uids():
             summary.mails += 1
             try:
@@ -235,11 +326,17 @@ def poll_once(cfg: MailConfig, root: str | Path, client: MailClient | None = Non
                 if msg is None:
                     summary.errors.append(f"Mail {uid.decode()}: nicht abholbar (FETCH)")
                 else:
-                    parts = extract_invoice_parts(msg)
+                    parts, skipped = extract_invoice_parts(msg, max_mb=cfg.max_attachment_mb)
+                    for s in skipped:
+                        summary.skipped += 1
+                        _log(f"ÜBERSPRUNGEN {s['filename']}: {s.get('detail', '')}")
                     if not parts:
-                        _log(f"Mail {uid.decode()}: keine XML/PDF-Anhänge — übersprungen")
+                        if not skipped:
+                            _log(f"Mail {uid.decode()}: keine XML/PDF-Anhänge — übersprungen")
                     else:
-                        for r in ingest_parts(Path(root), parts):
+                        if known_shas is None:
+                            known_shas = _load_known_shas(Path(root))
+                        for r in ingest_parts(Path(root), parts, known_shas=known_shas):
                             if r["status"] == "ok":
                                 summary.archived += 1
                                 if not r["valid"]:

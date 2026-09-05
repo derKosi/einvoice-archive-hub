@@ -256,8 +256,12 @@ EAH_IMAP_PASSWORD=… ./.venv/bin/eah watch --root ./archives/mandant1
 - **Konfiguration**: `--imap-host/--imap-user` oder `EAH_IMAP_*`-Env-Variablen;
   Passwort bewusst nur per `EAH_IMAP_PASSWORD` oder `--imap-password-file`
   (nicht als CLI-Flag — ps-Auslesung). Default Port 993/TLS,
-  `--imap-no-tls` für lokale Server. `--tenant`/`EAH_TENANT` wirkt wie
-  bei `put` (isoliertes Mandanten-Archiv).
+  `--imap-no-tls` für lokale Server. Socket-Timeout gegen Black-Hole-TCP
+  (`--imap-socket-timeout`, Default 60 s; ein Timeout ist ein normaler
+  Poll-Fehler — fail-open) und Anhangs-Größenlimit
+  (`--imap-max-attachment-mb`, Default 25 MB wie das API-Body-Limit;
+  größere Anhänge werden übersprungen und geloggt). `--tenant`/`EAH_TENANT`
+  wirkt wie bei `put` (isoliertes Mandanten-Archiv).
 - **Fail-open**: Netz-/IMAP-Störungen beenden den Dauerbetrieb nicht
   (Log + nächster Poll).
 

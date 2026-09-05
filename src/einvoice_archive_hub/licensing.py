@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import sys
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -71,19 +72,38 @@ class License:
     max_tenants: int | None  # None = unbegrenzt
 
     @property
-    def expired(self) -> bool:
-        """Ablaufdatum (einschließlich) überschritten — Betrieb läuft weiter."""
+    def expiry_state(self) -> str:
+        """Ablauf-Status: 'ok' | 'expired' | 'unbekannt'.
+
+        'unbekannt' = expires_at gesetzt, aber kein gültiges ISO-Datum
+        (z. B. vom Lizenzgeber falsch signiert). Bewusst NICHT als
+        'abgelaufen' gewertet (fail-open, nicht-brickend): Das
+        Mandanten-Limit läuft unverändert weiter, nur der sichtbare
+        Status unterscheidet sich von 'ok'. Beim Laden der Lizenz wird
+        einmalig eine stderr-Warnung ausgegeben (siehe
+        verify_license_bytes).
+        """
         if not self.expires_at:
-            return False
+            return "ok"
         try:
-            return date.fromisoformat(self.expires_at) < date.today()
+            expired = date.fromisoformat(self.expires_at) < date.today()
         except ValueError:
-            return False
+            return "unbekannt"
+        return "expired" if expired else "ok"
+
+    @property
+    def expired(self) -> bool:
+        """Ablaufdatum (einschließlich) überschritten — Betrieb läuft weiter.
+
+        Unparsbares expires_at ist 'unbekannt', nicht 'abgelaufen' — die
+        Expires-Logik wird dadurch NIEMALS härter (nicht-brickend).
+        """
+        return self.expiry_state == "expired"
 
     @property
     def status(self) -> str:
-        """'ok' | 'expired' — für /healthz und Banner (keine PII in healthz)."""
-        return "expired" if self.expired else "ok"
+        """'ok' | 'expired' | 'unbekannt' — für /healthz und Banner (keine PII in healthz)."""
+        return self.expiry_state
 
     @property
     def effective_max_tenants(self) -> int | None:
@@ -100,6 +120,20 @@ class License:
         """
         return check_new_tenant_allowed_count(
             existing_count, self.effective_max_tenants, self._limit_label()
+        )
+
+    def check_new_tenant_claim(self, count_including_claim: int) -> str | None:
+        """Limit-Prüfung NACH exklusivem Claim (siehe check_new_tenant_claimed).
+
+        Der frisch per os.mkdir angelegte Mandanten-Ordner ist in der
+        übergebenen Zählung bereits enthalten und wird hier wieder
+        abgezogen — geprüft wird gegen die Bestandsmenge VOR der
+        Neuanlage. (Der Claim selbst linearisiert die Neuanlage; der
+        Abzug macht die Prüfung mit derselben Semantik wie
+        check_new_tenant.)
+        """
+        return check_new_tenant_allowed_count(
+            max(count_including_claim - 1, 0), self.effective_max_tenants, self._limit_label()
         )
 
     def _limit_label(self) -> str:
@@ -170,20 +204,57 @@ def verify_license_bytes(data: bytes, public_key_pem: str | None = None) -> Lice
         return str(v) if v not in (None, "") else None
 
     max_tenants = doc.get("max_tenants")
-    if max_tenants is not None and not isinstance(max_tenants, int):
-        raise LicenseError("Feld max_tenants muss int oder null sein.")
+    if max_tenants is not None:
+        # bool ist int-Subklasse — bewusst explizit abweisen (True würde als 1
+        # zählen); negative Limits wären eine stille falsche Zählung.
+        if isinstance(max_tenants, bool) or not isinstance(max_tenants, int) or max_tenants < 0:
+            raise LicenseError(
+                "Feld max_tenants muss eine nicht-negative Ganzzahl oder null sein "
+                f"(0 = keine Neuanlage, null = unbegrenzt); erhalten: {max_tenants!r}."
+            )
     licensee = _opt_str("licensee")
     if not licensee:
         raise LicenseError("Lizenz ohne licensee-Feld ist ungültig.")
 
+    license_id = _opt_str("license_id") or "-"
+    expires_at = _opt_str("expires_at")
+    _warn_if_expiry_unparsable(license_id, expires_at)
+
     return License(
-        license_id=_opt_str("license_id") or "-",
+        license_id=license_id,
         licensee=licensee,
         tier=_opt_str("tier") or "standard",
         issued_at=_opt_str("issued_at"),
-        expires_at=_opt_str("expires_at"),
+        expires_at=expires_at,
         max_tenants=max_tenants,
     )
+
+
+# Einmal-Warnung pro Prozess: Die Lizenz wird im Dauerbetrieb (Web-UI,
+# healthz, jedes put) wiederholt geladen — die stderr-Warnung zu unparsbarem
+# expires_at soll nicht spammen, aber sichtbar bleiben.
+_EXPIRY_UNKNOWN_WARNED = False
+
+
+def _warn_if_expiry_unparsable(license_id: str, expires_at: str | None) -> None:
+    """Eine stderr-Warnung (einmal pro Prozess) bei unparsbarem expires_at.
+
+    Der Ablauf-Status wird 'unbekannt' (License.expiry_state) — Betrieb und
+    Mandanten-Limit laufen unverändert weiter (nicht-brickend, fail-open).
+    """
+    global _EXPIRY_UNKNOWN_WARNED
+    if expires_at is None or _EXPIRY_UNKNOWN_WARNED:
+        return
+    try:
+        date.fromisoformat(expires_at)
+    except ValueError:
+        _EXPIRY_UNKNOWN_WARNED = True
+        print(
+            f"WARNUNG: Lizenz {license_id}: expires_at {expires_at!r} ist kein gültiges "
+            "ISO-Datum — Ablauf-Status 'unbekannt' (nicht-brickend: Betrieb und "
+            "Mandanten-Limit laufen unverändert weiter).",
+            file=sys.stderr,
+        )
 
 
 def load_license_file(path: str | Path, public_key_pem: str | None = None) -> License:
@@ -246,12 +317,34 @@ def check_new_tenant_allowed(base_root: str | Path, license_: License | None) ->
     Rückgabe: Fehlermeldung oder None. (Aufrufkontext: 'put' auf einen
     noch nicht existierenden Mandanten-Root — Bestandsmandanten sind
     von der Prüfung ausgenommen, siehe License.check_new_tenant.)
+
+    Diese Variante prüft VOR der Neuanlage (Zählung ohne den neuen
+    Mandanten). Das exklusive Gate nutzt check_new_tenant_claimed.
     """
     if license_ is None:
         return check_new_tenant_allowed_count(
             count_tenants(base_root), EVALUATION_MAX_TENANTS, "Evaluationsmodus (keine Lizenz aktiv)"
         )
     return license_.check_new_tenant(count_tenants(base_root))
+
+
+def check_new_tenant_claimed(base_root: str | Path, license_: License | None) -> str | None:
+    """Limit-Prüfung NACH exklusivem Verzeichnis-Claim (TOCTOU-freies Gate).
+
+    Der Aufrufer (cli._tenant_license_gate) hat das Mandanten-Verzeichnis
+    bereits atomar per os.mkdir angelegt — der frische Ordner zählt in
+    count_tenants schon mit und wird abgezogen; geprüft wird gegen die
+    Bestandsmenge VOR der Neuanlage. Nur der Anleger prüft das Limit;
+    FileExistsError beim Claim bedeutet Bestandsmandant (nie begrenzt).
+    """
+    total = count_tenants(base_root)
+    if license_ is None:
+        return check_new_tenant_allowed_count(
+            max(total - 1, 0),
+            EVALUATION_MAX_TENANTS,
+            "Evaluationsmodus (keine Lizenz aktiv)",
+        )
+    return license_.check_new_tenant_claim(total)
 
 
 def check_new_tenant_allowed_count(existing_count: int, limit: int | None, label: str) -> str | None:
