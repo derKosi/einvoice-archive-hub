@@ -110,9 +110,11 @@ verifizieren also weiterhin; für ein inhaltlich frisches Bundle einen neuen
 - **Per-Datei, nicht per-Entry**: XML und (bei `--include-pdf`) PDF sind
   getrennte Übertragungen mit eigenem Log-Eintrag — ein PDF-only-Fehler ist
   einzeln wiederholbar.
-- **Kein Retry-Queue** (gleiche Philosophie wie Webhooks): ein Lauf,
-  sichtbare Status je Datei, der nächste Lauf überspringt Bekanntes. Das Log
-  wächst append-only — Rotation durch Archivieren, nie mitten im Lauf kürzen.
+- **Kein automatischer Retry-Queue** (bewusst anders als Webhooks mit deren
+  Journal/Replay): ein Lauf, sichtbare Status je Datei, der nächste Lauf
+  überspringt per Push-Log Bekanntes — Wiederholung ist einfach ein erneuter
+  Lauf. Das Log wächst append-only — Rotation durch Archivieren, nie mitten
+  im Lauf kürzen.
 - **Größenlimit**: 20 MB je Datei (`MAX_DOCUMENT_BYTES` in `datevexport.py`);
   größere Dateien sind ein je-Datei-Fehler.
 

@@ -6,6 +6,13 @@ Ausfall/Timeout (Ingest bleibt ok, Fehler sichtbar), Konfiguration je
 Mandanten-Root, Idempotenz (Re-Upload löst keinen Webhook aus) sowie der
 parallele Versand (hängendes Ziel blockiert den Batch nicht bis
 Summe-der-Timeouts).
+
+Zuverlässigkeit (Journal + Replay, at-least-once): toter Empfänger →
+pending-Eintrag im append-only ``webhook-delivery-log.jsonl`` (Ingest
+weiterhin fail-open), ``eah webhooks replay`` versendet nach Erholung frisch
+signiert und hängt resolved-Einträge an, opportunistischer Auto-Retry je
+dispatch mit Deckel 10, tolerantes Lesen halber Journal-Zeilen,
+--target-Filter.
 """
 from __future__ import annotations
 
@@ -21,11 +28,25 @@ from pathlib import Path
 import pytest
 
 from einvoice_archive_hub.cli import main
-from einvoice_archive_hub.webhooks import build_payload, dispatch, load_targets
+from einvoice_archive_hub.webhooks import (
+    DELIVERY_LOG_NAME,
+    attempt_counts,
+    build_payload,
+    dispatch,
+    journal_path,
+    load_targets,
+    pending_deliveries,
+    read_journal,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 DATA = REPO / "data" / "kosuit-testsuite"
 VALID_XML = DATA / "01.01a-INVOICE_ubl.xml"
+
+# Erlaubte Journal-Felder — KEINE Payloads im Journal (nur Metadaten).
+_JOURNAL_KEYS = frozenset(
+    {"kind", "ts", "target", "doc_sha", "event_key", "status", "attempt", "detail", "mode"}
+)
 
 
 class _HookServer:
@@ -117,12 +138,24 @@ def _write_config(root: Path, targets: list[dict]) -> None:
     )
 
 
-def _put(root: Path, extra_env: dict | None = None, monkeypatch=None) -> int:
-    argv = ["archive", "--root", str(root), "put", str(VALID_XML)]
+def _put(root: Path, extra_env: dict | None = None, monkeypatch=None,
+         file: Path | None = None) -> int:
+    argv = ["archive", "--root", str(root), "put", str(file or VALID_XML)]
     if extra_env and monkeypatch:
         for k, v in extra_env.items():
             monkeypatch.setenv(k, v)
     return main(argv)
+
+
+def _variant(tmp_path: Path, n: int) -> Path:
+    """Dokument-Variante mit eigenem SHA-256 (Kommentar ändert Bytes, nicht
+    die Validität) — für Tests mit vielen Distinct-Entries (Auto-Retry-Deckel)."""
+    out = tmp_path / f"variant-{n:03d}.xml"
+    out.write_text(
+        VALID_XML.read_text(encoding="utf-8").replace("?>", f"?>\n<!-- variante {n} -->", 1),
+        encoding="utf-8",
+    )
+    return out
 
 
 # ---------- Unit: load_targets / build_payload ----------
@@ -346,3 +379,214 @@ def test_webhook_config_per_tenant(tmp_path, hook_server, monkeypatch):
                if (DATA / "01.02a-INVOICE_ubl.xml").exists() else str(VALID_XML)])
     assert rc == 0
     assert len(hook_server.requests) == before
+
+
+# ---------- Zuverlässigkeit: Journal + Replay (at-least-once) ----------
+
+
+def test_put_dead_server_writes_pending_journal(tmp_path, capsys):
+    """(a) Toter Server: attempt(error)- + pending-Eintrag im Journal,
+    Ingest weiterhin fail-open (Exit 0, Fehler sichtbar). Keine Payloads."""
+    root = tmp_path / "arch"
+    root.mkdir()
+    dead = "http://127.0.0.1:1/unreachable"
+    _write_config(root, [{"url": dead, "timeout": 1}])
+
+    rc = _put(root)
+    assert rc == 0  # fail-open unverändert: Exit-Code nur über Validierung
+    assert "webhook [FEHLER]" in capsys.readouterr().out
+
+    recs = read_journal(root)
+    assert recs, "Journal wurde geschrieben"
+    assert all(set(r) <= _JOURNAL_KEYS for r in recs)  # KEINE Payloads im Journal
+    attempts = [r for r in recs if r["kind"] == "attempt"]
+    pend = [r for r in recs if r["kind"] == "pending"]
+    assert len(attempts) == 1 and len(pend) == 1
+    a = attempts[0]
+    assert a["status"] == "error" and a["attempt"] == 1 and a["detail"]
+    assert a["target"] == dead and a["ts"]
+    p = pend[0]
+    assert p["doc_sha"] == a["doc_sha"]
+    assert p["event_key"] == f"{p['doc_sha']}|{dead}"  # deterministisch
+    # Entry trotzdem im Archiv (fail-open), pending abgeleitet lesbar
+    assert pending_deliveries(root)[0]["event_key"] == p["event_key"]
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        main(["archive", "--root", str(root), "list"])
+    assert "Eintrag" in buf.getvalue() or "01.01a" in buf.getvalue()
+
+
+def test_replay_resolves_after_recovery(tmp_path, capsys):
+    """(b) Server erholt: replay resolved, Journal erhält attempt(ok, #2)
+    + resolved, pending-Liste leer, Exit 0."""
+    s = _HookServer(status=500)
+    try:
+        root = tmp_path / "arch"
+        root.mkdir()
+        _write_config(root, [{"url": s.url(), "secret": "x"}])
+        assert _put(root) == 0
+        before = pending_deliveries(root)
+        assert len(before) == 1 and before[0]["target"] == s.url()
+
+        s.status = 200
+        rc = main(["webhooks", "--root", str(root), "replay"])
+        assert rc == 0
+        assert len(s.requests) == 2  # Ursprungsversuch (500) + Replay
+
+        recs = read_journal(root)
+        attempts = [r for r in recs if r["kind"] == "attempt"]
+        assert [a["attempt"] for a in attempts] == [1, 2]
+        assert attempts[0]["status"] == "error"
+        assert attempts[1]["status"] == "ok"
+        assert attempts[1]["target"] == s.url()
+        resolved = [r for r in recs if r["kind"] == "resolved"]
+        assert len(resolved) == 1
+        assert resolved[0]["mode"] == "replay"
+        assert resolved[0]["event_key"] == before[0]["event_key"]
+        assert pending_deliveries(root) == []
+        assert "replay [OK    ]" in capsys.readouterr().out
+    finally:
+        s.stop()
+
+
+def test_replay_dead_server_stays_pending_exit_1(tmp_path, capsys):
+    """(c) replay gegen toten Server: bleibt pending, Exit 1, kein resolved."""
+    root = tmp_path / "arch"
+    root.mkdir()
+    dead = "http://127.0.0.1:1/unreachable"
+    _write_config(root, [{"url": dead, "timeout": 1}])
+    assert _put(root) == 0
+    key = pending_deliveries(root)[0]["event_key"]
+
+    rc = main(["webhooks", "--root", str(root), "replay"])
+    assert rc == 1
+    assert "replay [FEHLER" in capsys.readouterr().out
+    assert attempt_counts(root)[key] == 2  # Ursprungsversuch + Replay-Versuch
+    recs = read_journal(root)
+    assert not [r for r in recs if r["kind"] == "resolved"]
+    pend = pending_deliveries(root)
+    assert len(pend) == 1 and pend[0]["event_key"] == key
+
+
+def test_auto_retry_cap_ten_visible_at_stub(tmp_path, capsys):
+    """(d) Auto-Retry-Deckel: 12 pending, 13. Ingest nach Erholung versendet
+    GENAU die 10 ältesten mit (am Stub zählbar) + das neue Event; die
+    11./12. bleiben pending."""
+    s = _HookServer(status=500)
+    try:
+        root = tmp_path / "arch"
+        root.mkdir()
+        _write_config(root, [{"url": s.url()}])
+        for n in range(1, 13):
+            assert _put(root, file=_variant(tmp_path, n)) == 0
+        pending_before = pending_deliveries(root)
+        assert len(pending_before) == 12
+        oldest10 = [p["doc_sha"] for p in pending_before[:10]]
+        newest2 = {p["doc_sha"] for p in pending_before[10:]}
+
+        s.status = 200
+        n_before = len(s.requests)
+        assert _put(root, file=_variant(tmp_path, 13)) == 0
+        # Genau 11 neue Requests: 10 Auto-Retries (ohne Deckel wären es 12
+        # Retries + 1 Event = 13) + das neue Event. Während der 12 toten
+        # Erstversuche läuft je put ebenfalls bis zu 10 Retry-Versuche gegen
+        # den toten Stub (opportunistisch, fail-open) — deshalb relativ zählen.
+        assert len(s.requests) - n_before == 11
+        new_bodies = [json.loads(r["body"]) for r in s.requests[n_before:]]
+        retry_shas = {b["sha256"] for b in new_bodies}
+        doc13 = retry_shas - set(oldest10)
+        assert len(doc13) == 1
+        assert retry_shas == set(oldest10) | doc13  # genau die 10 ältesten …
+        assert not (newest2 & retry_shas)           # … Deckel: 11./12. nicht
+        pend_after = pending_deliveries(root)
+        assert len(pend_after) == 2
+        assert {p["doc_sha"] for p in pend_after} == newest2
+        # Retries sichtbar (fail-open, niemals still) — hier: alle resolved
+        assert "webhook retry [OK" in capsys.readouterr().err
+    finally:
+        s.stop()
+
+
+def test_journal_tolerates_half_line(tmp_path):
+    """(e) Halbe/kaputte Journal-Zeile wird beim Lesen übersprungen —
+    gültige Einträge bleiben nutzbar (Muster: _append_push_log/_load_push_log)."""
+    root = tmp_path / "arch"
+    root.mkdir()
+    sha = "ab" * 32
+    good = {"kind": "pending", "ts": "2026-09-06T00:00:00+00:00", "target": "http://x/h",
+            "doc_sha": sha, "event_key": f"{sha}|http://x/h", "detail": "HTTP 500"}
+    (root / DELIVERY_LOG_NAME).write_text(
+        json.dumps(good, sort_keys=True) + "\n" + '{"kind":"pending","ts":"2026-09-06T00:',
+        encoding="utf-8",
+    )
+    assert journal_path(root).is_file()
+    recs = read_journal(root)
+    assert len(recs) == 1 and recs[0]["event_key"] == good["event_key"]
+    pend = pending_deliveries(root)
+    assert len(pend) == 1 and pend[0]["doc_sha"] == sha
+    assert attempt_counts(root) == {}  # attempt-Zählung toleriert ebenfalls
+
+
+def test_replay_signature_fresh_and_valid(tmp_path):
+    """(f) Replay sendet frisch signiert: neuer UNIX-Zeitstempel, HMAC-Schema
+    unverändert gültig am Empfänger, Body deterministisch identisch."""
+    s = _HookServer(status=500)
+    try:
+        secret = "replay-hmac-secret"
+        root = tmp_path / "arch"
+        root.mkdir()
+        _write_config(root, [{"url": s.url(), "secret": secret}])
+        assert _put(root) == 0
+        first = s.requests[0]
+
+        time.sleep(1.1)  # Zeitstempel sind UNIX-Sekunden → strikt neuer ts
+        s.status = 200
+        assert main(["webhooks", "--root", str(root), "replay"]) == 0
+        second = s.requests[1]
+
+        ts1 = first["headers"]["x-eah-timestamp"]
+        ts2 = second["headers"]["x-eah-timestamp"]
+        assert int(ts2) > int(ts1)  # frisch signiert, nicht der alte Zeitstempel
+        sig = second["headers"]["x-eah-signature"]
+        expected = hmac.new(secret.encode(), f"{ts2}.".encode() + second["body"],
+                            hashlib.sha256).hexdigest()
+        assert sig == "sha256=" + expected
+        assert second["headers"]["x-eah-event"] == "invoice.archived"
+        assert second["headers"]["x-eah-doc-id"] == first["headers"]["x-eah-doc-id"]
+        assert second["body"] == first["body"]  # Rekonstruktion aus dem Archiv-Entry
+    finally:
+        s.stop()
+
+
+def test_replay_target_filter(tmp_path):
+    """(g) --target bearbeitet nur das gewählte Ziel (andere pending bleiben,
+    Exit 0 solange der bearbeitete Teil resolved); danach --all: tot → Exit 1."""
+    s = _HookServer(status=500)
+    try:
+        root = tmp_path / "arch"
+        root.mkdir()
+        dead = "http://127.0.0.1:1/unreachable"
+        _write_config(root, [{"url": s.url(), "secret": "x"}, {"url": dead, "timeout": 1}])
+        assert _put(root) == 0
+        assert len(pending_deliveries(root)) == 2
+
+        s.status = 200
+        rc = main(["webhooks", "--root", str(root), "replay", "--target", s.url()])
+        assert rc == 0  # bearbeiteter Scope (nur Ziel A) vollständig resolved
+        assert len(s.requests) == 2  # Erstversuch (500) + Replay, nur Ziel A
+        keys = {r["event_key"] for r in read_journal(root) if r["kind"] == "resolved"}
+        assert len(keys) == 1 and keys.pop().endswith(s.url())
+        pend = pending_deliveries(root)
+        assert len(pend) == 1 and pend[0]["target"] == dead  # B unangetastet
+
+        rc = main(["webhooks", "--root", str(root), "replay", "--all"])
+        assert rc == 1  # toters Ziel B bleibt pending → Alert-Signal
+        assert len(s.requests) == 2  # Ziel A nicht erneut berührt
+        assert pending_deliveries(root)[0]["target"] == dead
+        b_attempts = [r for r in read_journal(root)
+                      if r["kind"] == "attempt" and r["target"] == dead]
+        assert len(b_attempts) == 2 and b_attempts[1]["status"] == "error"
+    finally:
+        s.stop()

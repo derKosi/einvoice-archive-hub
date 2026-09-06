@@ -805,6 +805,13 @@ def main(argv=None) -> int:
     _add_watch(w)
     w.set_defaults(func=_cmd_watch)
 
+    wh = sub.add_parser(
+        "webhooks",
+        help="Webhook-Zustellung: verlorene Events aus dem Journal nachsenden",
+    )
+    _add_webhooks(wh)
+    wh.set_defaults(func=_cmd_webhooks)
+
     args = ap.parse_args(argv)
     return args.func(args)
 
@@ -998,6 +1005,129 @@ def _cmd_watch(args) -> int:
     except KeyboardInterrupt:
         print("\nIMAP-Watcher beendet.")
         return 0
+
+
+def _add_webhooks(p):
+    """eah webhooks: Journal-basierte Nachzustellung (kein verlorenes Event).
+
+    Layout wie license/archive (op-Subparser), damit künftige Operationen
+    (z. B. ein Test-Versand) ohne Formatbruch ergänzt werden können.
+    """
+    p.add_argument(
+        "--root", default=None, help="Archiv-Verzeichnis. Alternative: "
+        "Umgebungsvariable EAH_ROOT — das Flag hat Vorrang.",
+    )
+    _add_tenant_arg(p)
+    sub = p.add_subparsers(dest="op", required=True)
+
+    rp = sub.add_parser(
+        "replay",
+        help="Pending-Einträge aus webhook-delivery-log.jsonl erneut versenden "
+             "(Payload aus dem Archiv rekonstruiert, frisch signiert; Journal "
+             "bleibt append-only). Exit 1, wenn ein bearbeiteter Eintrag "
+             "weiterhin pending ist.",
+    )
+    rp.add_argument(
+        "--limit", type=int, default=50, metavar="N",
+        help="Maximale Anzahl pending-Einträge je Lauf (Default 50); übrige "
+             "Einträge bleiben für den nächsten Lauf offen. --all hebt das Limit auf.",
+    )
+    rp.add_argument(
+        "--target", default=None, metavar="URL",
+        help="Nur pending-Einträge für dieses Ziel bearbeiten (Default: alle Ziele).",
+    )
+    rp.add_argument(
+        "--all", action="store_true",
+        help="Alle pending-Einträge bearbeiten (ohne Limit; --limit wird ignoriert).",
+    )
+
+
+def _cmd_webhooks(args) -> int:
+    root, rc = _resolve_root(args)
+    if rc:
+        return rc
+    gate_rc = _tenant_license_gate(args)
+    if gate_rc:
+        return gate_rc
+    if args.op == "replay":
+        return _webhooks_replay(args, root)
+    print(f"FEHLER: unbekannte webhooks-Operation {args.op!r}")
+    return 2
+
+
+def _webhooks_replay(args, root: Path) -> int:
+    """Replay: liest pending-Einträge und versendet sie frisch signiert.
+
+    Die Payload wird ausschließlich aus dem Archiv-Entry rekonstruiert
+    (doc_sha → Entry; das Journal enthält bewusst keine Payloads). Erfolg
+    hängt resolved-Einträge ans append-only Journal, Fehlversuche neue
+    pending-Einträge. Exit 0 = jeder bearbeitete Eintrag resolved (auch
+    "nichts pending"; durch Limit/Filter übrige Einträge bleiben für den
+    nächsten Lauf offen und berühren den Exit-Code nicht) — Exit 1 =
+    mindestens ein bearbeiteter Eintrag bleibt pending (Ziel tot, Ziel
+    nicht mehr konfiguriert, Entry fehlt): Cron-/Alert-Signal.
+    """
+    if not args.all and args.limit < 1:
+        print("FEHLER: --limit muss ≥ 1 sein (oder --all verwenden).")
+        return 2
+
+    from .webhooks import (
+        DELIVERY_LOG_NAME,
+        attempt_counts,
+        load_targets,
+        next_attempt_number,
+        pending_deliveries,
+        replay_one,
+    )
+
+    open_items = pending_deliveries(root)
+    if not open_items:
+        print(f"Keine pending-Webhooks im Journal ({DELIVERY_LOG_NAME}).")
+        return 0
+    scope = open_items
+    if args.target is not None:
+        scope = [p for p in scope if p.get("target") == args.target]
+    if not args.all:
+        scope = scope[: args.limit]
+
+    from .gobd import ArchiveStore
+
+    entries = {e.sha256: e for e in ArchiveStore(root).list_entries()}
+    by_url = {t["url"]: t for t in load_targets(root)}
+    counts = attempt_counts(root)
+
+    resolved = 0
+    failed = 0
+    for p in scope:
+        target_url = p.get("target")
+        doc_sha = p.get("doc_sha")
+        key = p.get("event_key")
+        if not (isinstance(target_url, str) and isinstance(doc_sha, str) and isinstance(key, str)):
+            print(f"replay [FEHLER] {target_url}  doc {doc_sha}  inkonsistenter Journal-Eintrag — bleibt pending")
+            failed += 1
+            continue
+        entry = entries.get(doc_sha)
+        cfg = by_url.get(target_url)
+        if entry is None:
+            print(f"replay [FEHLER] {target_url}  doc {doc_sha}  Entry nicht im Archiv-Index — bleibt pending")
+            failed += 1
+            continue
+        if cfg is None:
+            print(f"replay [FEHLER] {target_url}  doc {doc_sha}  Ziel nicht (mehr) in webhooks.json konfiguriert — bleibt pending")
+            failed += 1
+            continue
+        res = replay_one(root, p, cfg, entry, attempt=next_attempt_number(counts, key))
+        mark = "OK" if res["resolved"] else "FEHLER"
+        print(f"replay [{mark:6}] {res['url']}  doc {(doc_sha or '?')[:12]}…  {res['detail']}")
+        if res["resolved"]:
+            resolved += 1
+        else:
+            failed += 1
+    print(
+        f"{len(scope)} pending bearbeitet: {resolved} resolved, {failed} fehlgeschlagen; "
+        f"{len(open_items) - resolved} pending offen."
+    )
+    return 1 if failed else 0
 
 
 def _cmd_license(args) -> int:

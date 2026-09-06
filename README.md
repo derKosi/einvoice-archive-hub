@@ -24,7 +24,7 @@ Rechnung.
 | **GoBD-Archiv-Store** | Content-addressed Blobs (SHA-256), append-only JSONL-Index, **Tamper-evidente Hash-Chain** (Genesis → jeder Eintrag verknüpft den vorherigen), idempotente Aufnahme |
 | **Struktur-Index** | Extraktion von BT-Kernfeldern aus UBL *und* UN/CEFACT CII (Nummer, Datum, Lieferant, Käufer, Leitweg-ID, Netto/USt/Brutto, Währung) → abfragbar & aggregierbar |
 | **Viewer** | Offizieller KoSIT XRechnung-Viewer (Apache-2.0) als eingebettete HTML-Ansicht jedes archivierten Dokuments |
-| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku/export-z7/export-datev`, `license install/status/show`, `serve` |
+| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku/export-z7/export-datev`, `webhooks replay`, `license install/status/show`, `serve` |
 | **Web-UI** | Stdlib-Server: Übersicht mit Suche/Datums-/Statusfiltern, Upload-Formular (XML & ZUGFeRD-PDF), Detailseiten, Empty/Error-States; optionale Bearer-Auth (`--token`/`EAH_TOKEN`), Body-Limit 25 MB, opt-in Access-Log |
 | **Z7/GDPdU-Export** | `eah … export-z7`: index.xml (dokumentierte Felder, Encoding, Trennzeichen) + rechnungen.csv + Original-XML-Belege + SHA256SUMS + chain-report |
 | **DATEV-Weiterleitung** | `eah … export-datev`: Bundle valider Belege (Original-XML + Manifest + Prüfsummen) für die Kanzlei; opt-in `--push` an DATEV accounting:documents — siehe Abschnitt „DATEV (accounting:documents)" |
@@ -137,6 +137,24 @@ Archiv-Root — und damit je Mandant — in `webhooks.json`:
   anderen Ziele und den Ingest nicht.
 - **Idempotenz**: Ein Dedup-Treffer (bereits archivierter Beleg) löst kein
   Event aus.
+- **Zustell-Journal (kein verlorenes Event)**: Jeder Versand je Ziel wird im
+  append-only `webhook-delivery-log.jsonl` im Archiv-Root protokolliert —
+  `attempt` (Zeitstempel, Ziel, `doc_sha`, `event_key` = `doc_sha|target`,
+  Status ok/error, Versuch-Nummer, Kurzinfo), bei Fehlversuch zusätzlich ein
+  `pending`-Eintrag, bei erfolgreichem Nachversand ein `resolved`-Eintrag.
+  Nur Metadaten, **keine Payloads**; halbe/kaputte Zeilen werden beim Lesen
+  übersprungen, Einträge werden nie gelöscht.
+- **Replay & Auto-Retry**: `eah webhooks replay [--limit N] [--target URL]
+  [--all]` versendet offene pending-Einträge erneut — die Payload wird
+  deterministisch aus dem Archiv-Entry rekonstruiert (nicht aus dem Journal),
+  signiert frisch (neuer Zeitstempel, unverändertes HMAC-Schema). Default
+  `--limit 50`, `--all` ohne Limit; Exit 0, wenn jeder bearbeitete Eintrag
+  resolved ist, Exit 1 als Alert-Signal, wenn ein bearbeiteter Eintrag
+  weiterhin pending bleibt. Zusätzlich versendet jeder Ingest zu Beginn
+  bis zu **10** älteste pending-Einträge opportunistisch mit (gleicher
+  ThreadPool, Ingest bleibt führend). Empfänger sollten idempotent
+  verarbeiten (z. B. über `event_key`/`sha256`) — Zustellung ist
+  at-least-once.
 
 Payload-Beispiel:
 
@@ -156,8 +174,9 @@ Payload-Beispiel:
 ```
 
 Keine neuen Abhängigkeiten (stdlib `urllib`/`hmac`); nur http/https-Ziele.
-Weder Retry-Queue noch Zustellgarantie — Fachsoftware, die starke
-Zustellung braucht, soll pollen (`GET /api/entries`) statt zu lauschen.
+Zustellung ist **at-least-once** (Journal + Replay/Auto-Retry, s. o.) —
+Fachsoftware verarbeitet Events idempotent (z. B. über `event_key`/`sha256`)
+oder pollt (`GET /api/entries`) statt zu lauschen.
 
 ### DATEV (accounting:documents)
 

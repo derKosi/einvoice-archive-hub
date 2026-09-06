@@ -49,7 +49,10 @@ docker run -d --name eah \
 
 Webhooks: Ziele je (Mandanten-)Archiv in `<root>/webhooks.json` konfigurieren
 (siehe README-Abschnitt „Webhooks"); die Datei liegt auf dem Volume und wird
-je Versand frisch gelesen — kein Neustart nötig.
+je Versand frisch gelesen — kein Neustart nötig. Das Zustell-Journal
+`webhook-delivery-log.jsonl` (Retry-Basis für `eah webhooks replay`) liegt
+ebenfalls im (Mandanten-)Root auf dem Volume — nicht löschen/kürzen, sonst
+sind fehlgeschlagene Events nicht mehr nachsendbar.
 
 ## Volume-Berechtigungen (non-root)
 
