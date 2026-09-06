@@ -86,12 +86,31 @@ def test_tenant_missing_root_clear_error(tmp_path, capsys):
 
 
 def test_tenant_invalid_name_rejected(tmp_path, capsys):
-    """Pfad-Tricks in --tenant werden abgewiesen (Exit 2, kein Root angelegt)."""
-    for bad in ("../escape", "a/b", ".hidden"):
+    """Pfad-Tricks in --tenant werden abgewiesen (Exit 2, kein Root angelegt):
+    Separatoren, führender Punkt, '..'-Sequenz, Überlänge — Validierung VOR
+    jedem Dateisystem-Zugriff."""
+    for bad in ("../escape", "../evil", "a/b", ".hidden", "a..b", "x" * 65):
         rc = main(["archive", "--root", str(tmp_path), "--tenant", bad, "list"])
         assert rc == 2, bad
         assert "ungültiger Mandanten-Name" in capsys.readouterr().out
     assert not (tmp_path / "tenants").exists()
+
+
+def test_tenant_invalid_name_rejected_before_gate(tmp_path, capsys):
+    """Auch der Schreibpfad ('put') weist unsichere Namen VOR dem Lizenz-Gate
+    ab — es findet kein Dateisystem-Zugriff statt (kein tenants/-Ordner, kein
+    Claim, kein Rollback)."""
+    rc = main(["archive", "--root", str(tmp_path), "--tenant", "../evil", "put", str(VALID_XML)])
+    out = capsys.readouterr().out
+    assert rc == 2 and "ungültiger Mandanten-Name" in out
+    assert not (tmp_path / "tenants").exists()
+
+
+def test_tenant_name_length_boundaries(tmp_path):
+    """64 Zeichen sind erlaubt (Grenze inklusive), 65 nicht."""
+    assert _put(tmp_path, "a" * 64) == 0
+    rc = main(["archive", "--root", str(tmp_path), "--tenant", "a" * 65, "list"])
+    assert rc == 2
 
 
 def test_tenant_via_env_flag_precedence(tmp_path, monkeypatch):

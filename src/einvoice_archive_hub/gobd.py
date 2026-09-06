@@ -121,6 +121,40 @@ _ENTRY_REQUIRED_FIELDS = frozenset(
 )
 
 
+@contextmanager
+def _exclusive_file_lock(lock_path: Path, timeout: float = LOCK_TIMEOUT_S):
+    """Exklusive Dateisperre (flock) auf einem Lock-File — Grundmechanik von
+    ``ArchiveStore._archive_lock``, auch ohne Store-Objekt nutzbar (z. B.
+    Mandanten-Gate in cli.py, das VOR jedem Store-Konstruktor laufen muss).
+    Nicht-POSIX → harter RuntimeError (gleiche Entscheidung wie _archive_lock).
+    """
+    if fcntl is None:
+        raise RuntimeError(
+            "Exklusive Archiv-Sperre benötigt POSIX (fcntl.flock); "
+            "auf diesem System nicht verfügbar — Schreibzugriff wird verweigert."
+        )
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as err:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Archiv-Sperre {lock_path} nicht innerhalb "
+                        f"von {timeout:.1f}s erhalten"
+                    ) from err
+                time.sleep(LOCK_POLL_S)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 class ArchiveStore:
     """Dateisystem-basierter, append-only Archivspeicher."""
 
@@ -169,32 +203,8 @@ class ArchiveStore:
         RuntimeError statt stiller Degradation: GoBD-Integrität geht vor
         Verfügbarkeit.
         """
-        if fcntl is None:
-            raise RuntimeError(
-                "Exklusive Archiv-Sperre benötigt POSIX (fcntl.flock); "
-                "auf diesem System nicht verfügbar — store() verweigert "
-                "den Schreibzugriff."
-            )
-        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-        try:
-            deadline = time.monotonic() + timeout
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError as err:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            f"Archiv-Sperre {self.lock_path} nicht innerhalb "
-                            f"von {timeout:.1f}s erhalten"
-                        ) from err
-                    time.sleep(LOCK_POLL_S)
-            try:
-                yield
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        with _exclusive_file_lock(self.lock_path, timeout):
+            yield
 
     @staticmethod
     def _quarantine_record(lineno: int, line: str, reason: str) -> dict:

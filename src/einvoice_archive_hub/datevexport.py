@@ -39,6 +39,12 @@ Design-Entscheidungen (bewusst):
   vor dem ersten Netzaufruf ab (Exit 2), bei Freigabe läuft eine laute
   stderr-WARNUNG mit. Offensichtlich kaputte URLs (kein http(s)-Schema,
   kein Host) sind immer ein Preflight-Fehler.
+- **Redirect-Hops unter demselben Gate**: CPython urllib folgt https→http-
+  Redirects still — das Gate auf die base_url allein sähe nur die erste
+  URL. Der eigene Redirect-Handler (``_GatedRedirectHandler``) prüft daher
+  JEDEN Hop gegen dieselben Regeln: https ok; http nur mit Freigabe +
+  lauter stderr-WARNUNG; alles andere (kaputtes Ziel) → Abbruch mit klarer
+  Meldung. Kein stiller Downgrade.
 - **Keine neuen Dependencies** (stdlib ``urllib``/``uuid``/``csv``/``json``).
 """
 from __future__ import annotations
@@ -380,18 +386,73 @@ def build_multipart(*, filename: str, content_type: str, file_bytes: bytes, meta
     return f"multipart/form-data; boundary={boundary}", body
 
 
+class _GatedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prüft JEDEN Redirect-Hop gegen dieselben base_url-Gate-Regeln.
+
+    CPython folgt https→http-Redirects still (kein Downgrade-Schutz) — das
+    base_url-Gate (``base_url_preflight``) sieht nur die erste URL. Diese
+    Handler-Klasse greift deshalb VOR jedem Folgerequest ein:
+
+    - https-Ziel: normal folgen.
+    - http-Ziel: nur mit expliziter Freigabe (``allow_insecure``), mit
+      lauter stderr-WARNUNG je Hop.
+    - alles andere (kein Schema/Host): Abbruch mit klarer Meldung.
+
+    Verstöße werden als ``BaseUrlError`` geworfen (kein stiller Downgrade,
+    kein Rückfall auf die Redirect-Antwort).
+    """
+
+    def __init__(self, allow_insecure: bool = False):
+        self.allow_insecure = allow_insecure
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001 — Signatur wie Basisklasse
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise BaseUrlError(
+                f"Redirect-Ziel {newurl!r} ist keine gültige http(s)-URL — Hop abgelehnt "
+                "(gleiche Regel wie das base_url-Gate; kein stiller Downgrade)."
+            )
+        if parsed.scheme != "https":
+            if not self.allow_insecure:
+                raise BaseUrlError(
+                    f"Redirect-Downgrade auf nicht-HTTPS {newurl!r} abgelehnt — "
+                    "Freigabe nötig: --insecure-base-url bzw. "
+                    f"{INSECURE_BASE_URL_ENV}=1 (dieselbe Regel wie für die base_url)."
+                )
+            print(
+                f"WARNUNG: DATEV-Push folgt Redirect auf nicht-HTTPS {newurl!r} — "
+                "Token und Belege laufen unverschlüsselt (explizit freigegeben).",
+                file=sys.stderr,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_opener(allow_insecure: bool) -> urllib.request.OpenerDirector:
+    """Opener-Factory (Test-Seam): Gated-Redirect-Handler statt Default."""
+    return urllib.request.build_opener(_GatedRedirectHandler(allow_insecure=allow_insecure))
+
+
 def _http_request(
-    method: str, url: str, *, headers: dict | None = None, body: bytes | None = None, timeout: float = DEFAULT_TIMEOUT_S
+    method: str,
+    url: str,
+    *,
+    headers: dict | None = None,
+    body: bytes | None = None,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    allow_insecure: bool = False,
 ) -> tuple[int, bytes]:
     """Einziger Netz-Seam dieses Moduls (Tests ersetzen ihn via monkeypatch).
 
-    HTTP-Fehlerstatus wird als ``(code, body)`` zurückgegeben (kein Raise),
-    damit _classify den Body auf Duplicate-Marker prüfen kann; URLError/
-    Timeout/DNS propagieren bewusst (Aufrufer stuft als "error" ein).
+    Redirect-Hops laufen über ``_GatedRedirectHandler`` — ein Downgrade auf
+    nicht-HTTPS ohne Freigabe bricht den Request mit ``BaseUrlError`` ab
+    (kein stiller Folgen). HTTP-Fehlerstatus wird als ``(code, body)``
+    zurückgegeben (kein Raise), damit _classify den Body auf Duplicate-
+    Marker prüfen kann; URLError/Timeout/DNS propagieren bewusst (Aufrufer
+    stuft als "error" ein).
     """
     req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _build_opener(allow_insecure).open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         try:
@@ -465,8 +526,10 @@ class BaseUrlError(ValueError):
     """base_url-Verstoß (kaputt oder nicht freigegebenes Nicht-HTTPS).
 
     Wird von push_entries VOR dem ersten Netzaufruf geworfen; die CLI
-    prüft dieselbe Logik bereits im Preflight (Exit 2) und erreicht den
-    Fehlerfall für den Nutzer daher nie.
+    prüft dieselbe Logik bereits im Preflight (Exit 2). Während des Laufs
+    kann der Fehler zusätzlich aus dem Redirect-Gate entstehen (Hop auf
+    nicht freigegebenes Nicht-HTTPS) — er wird je Datei als "error"
+    sichtbar, nie still verschluckt.
     """
 
 
@@ -554,7 +617,8 @@ def push_entries(
     bei freigegebenem Nicht-HTTPS läuft eine laute stderr-WARNUNG. Das Gate
     gilt für den ganzen Push-Auftrag — auch für dry_run, damit der Plan
     nicht aus einer Konfiguration erzeugt wird, die der echte Lauf
-    zurückweisen würde.
+    zurückweisen würde — und dank _GatedRedirectHandler für JEDEN Redirect-
+    Hop derselben Übertragung (kein stiller Downgrade mitten im Lauf).
     """
     problems = base_url_preflight(cfg, allow_insecure=allow_insecure)
     if problems:
@@ -614,7 +678,10 @@ def push_entries(
             url = f"{cfg.base_url.rstrip('/')}/clients/{urllib.parse.quote(str(cfg.client_id), safe='')}/documents"
             headers = {"Authorization": f"Bearer {token}", "Content-Type": content_type_header}
             try:
-                code, resp_body = _http_request("POST", url, headers=headers, body=body, timeout=cfg.timeout)
+                code, resp_body = _http_request(
+                    "POST", url, headers=headers, body=body, timeout=cfg.timeout,
+                    allow_insecure=allow_insecure,
+                )
                 status, detail = _classify(code, resp_body)
             except Exception as exc:  # noqa: BLE001 — Netz-/Timeout-/DNS-Fehler je Datei sichtbar machen
                 status, detail = "error", f"{type(exc).__name__}: {exc}"[:200]

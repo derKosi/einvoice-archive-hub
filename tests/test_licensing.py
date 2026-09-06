@@ -381,6 +381,25 @@ class TestTenantClaimGate:
         assert results == [0, 0]
         assert count_tenants(tmp_path) == 1
 
+    def test_gate_race_same_name_at_limit_never_slips_through(self, tmp_path, monkeypatch):
+        """FIX Claim-Race: Am Limit racen zwei Prozesse um DENSELBEN neuen
+        Namen — der FileExistsError-Pfad ("Bestandsmandant") darf niemals
+        durchwinken, solange der Sieger-Claim noch zurückgerollt werden
+        kann (alter Bug: Mandant trotz Limit). Claim + Limit-Prüfung +
+        Rollback laufen jetzt in einer kritischen Sektion unter derselben
+        flock-Sperre (tenants/.gate.lock) und serialisieren sich dadurch."""
+        monkeypatch.delenv("EAH_TENANT", raising=False)
+        monkeypatch.delenv("EAH_LICENSE", raising=False)
+        (tmp_path / "tenants" / "voll").mkdir(parents=True)
+        for _ in range(5):  # mehrfach: das alte Race-Fenster war mikrosekundig
+            results = self._race(
+                lambda: _tenant_license_gate(self._gate_args(tmp_path, "neu")),
+                lambda: _tenant_license_gate(self._gate_args(tmp_path, "neu")),
+            )
+            assert results == [2, 2]  # beide sehen die Limit-Abweisung, keiner "Bestandsmandant"
+            assert not (tmp_path / "tenants" / "neu").exists()  # Rollback vollständig
+            assert count_tenants(tmp_path) == 1  # kein Mandant ohne Gate-Pass entstanden
+
     def test_gate_race_different_names_at_limit_rolls_back(self, tmp_path, monkeypatch):
         """Limit erreicht, zwei VERSCHIEDENE Namen racen: beide Neuanlagen
         scheitern mit Exit 2, geclaimte Ordner werden best-effort entfernt

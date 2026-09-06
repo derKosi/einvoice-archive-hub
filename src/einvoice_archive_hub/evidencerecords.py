@@ -29,13 +29,18 @@ und explizit dokumentiert statt voller TR-ESOR-Konformität):
 - **Lücken-Semantik bei korrupten Alt-Records (M-A)**: Korrupte/unkennbare
   Records werden beim Laden übersprungen, aber NICHT mehr still mitgezählt
   (kein fail-open): Ihr Cover-Intervall gilt nur als gedeckt, wenn es aus
-  der Record-Kette rekonstruierbar ist — Start = Ende des letzten lesbaren
-  Vorgängers + 1 (der erste Record beginnt strukturell bei 0), Ende =
-  Start des nächsten lesbaren Nachfolgers − 1. Sonst bleibt die Abdeckung
-  als Lücke offen und der nächste Record beginnt an der kleinsten nicht
-  nachweisbar gedeckten Indexposition; notfalls wird bereits (vermutlich)
-  Gedecktes erneut gedeckt — niemals umgekehrt eine Lücke still gelassen.
-  ``verify_evidence_records`` meldet lesbar/unlesbar getrennt.
+  der Record-Kette rekonstruierbar ist UND der zugehörige TSA-Token
+  (``ers-NNNNNN.tsr``, gleiche Namenskonvention wie das Record-File)
+  existiert — sonst wäre korruptes JSON + gelöschter Token dauerhaft
+  „gedeckt", ohne dass ein Beweisstück vorliegt. Start = Ende des letzten
+  lesbaren Vorgängers + 1 (der erste Record beginnt strukturell bei 0),
+  Ende = Start des nächsten lesbaren Nachfolgers − 1. Sonst bleibt die
+  Abdeckung als Lücke offen und der nächste Record beginnt an der kleinsten
+  nicht nachweisbar gedeckten Indexposition; notfalls wird bereits
+  (vermutlich) Gedecktes erneut gedeckt — niemals umgekehrt eine Lücke
+  still gelassen. ``verify_evidence_records`` meldet lesbar/unlesbar
+  getrennt und unterscheidet in der CLI-Ausgabe „Lücke → Neuabdeckung im
+  nächsten Lauf" von „gedeckt-aber-flagged".
 - ``verify_evidence_records`` rekonstruiert je Record den Baum **aus dem
   Live-Index** und prüft: Positionen (append-only-Invariante), Root,
   Token-Imprint (versioniert, s.o.) + CMS-Signatur (opt-in Kette/Widerruf
@@ -114,9 +119,18 @@ def _ers_imprint_digest(root_bytes: bytes, prev_ers_sha256: str | None) -> bytes
     Der Vorgänger-Record-Hash geht als rohe 32-Byte-Digest ein; ohne
     Vorgänger (erster Record) 32 Null-Bytes (Genesis-Konvention). Feste
     32+32-Byte-Struktur → die Basis ist eindeutig zerlegbar, Root und
-    prev können einander nicht vortäuschen.
+    prev können einander nicht vortäuschen. Die Länge wird EXPLIZIT
+    geprüft (fail-closed mit klarer Meldung) statt still vom Rebuild-Check
+    des Verifizierers abhängig zu sein.
     """
-    prev_raw = bytes.fromhex(prev_ers_sha256) if prev_ers_sha256 else b"\x00" * 32
+    try:
+        prev_raw = bytes.fromhex(prev_ers_sha256) if prev_ers_sha256 else b"\x00" * 32
+    except ValueError as exc:
+        raise ValueError(f"prev_ers_sha256 ist kein gültiger Hex-Digest: {exc}") from exc
+    if len(root_bytes) != 32:
+        raise ValueError(f"merkle_root ergibt {len(root_bytes)} Bytes statt 32")
+    if len(prev_raw) != 32:
+        raise ValueError(f"prev_ers_sha256 ergibt {len(prev_raw)} Bytes statt 32")
     return hashlib.sha256(root_bytes + prev_raw).digest()
 
 
@@ -199,11 +213,46 @@ def _load_record_state(store: ArchiveStore) -> list[_RecordFile]:
     return state
 
 
+def _token_file_for(record_path: Path) -> Path:
+    """TSA-Token-File eines Records (Namenskonvention: <stem>.tsr, wie beim Schreiben)."""
+    return record_path.with_suffix(".tsr")
+
+
+def _reconstructed_interval(state: list[_RecordFile], i: int) -> tuple[int, int] | None:
+    """Cover-Intervall des unlesbaren Records an Position i aus der Kette rekonstruiert.
+
+    Start = Ende des letzten lesbaren Vorgängers + 1 (der erste Record
+    beginnt strukturell bei 0), Ende = Start des nächsten lesbaren
+    Nachfolgers − 1. ``None`` = nicht rekonstruierbar (Lücke).
+    """
+    if i == 0:
+        r_start: int | None = 0
+    else:
+        pred_end = None
+        for j in range(i - 1, -1, -1):
+            other = state[j].record
+            if other is not None:
+                pred_end = int(other["covers"]["end_index"])
+                break
+        r_start = None if pred_end is None else pred_end + 1
+    r_end: int | None = None
+    for j in range(i + 1, len(state)):
+        other = state[j].record
+        if other is not None:
+            r_end = int(other["covers"]["start_index"]) - 1
+            break
+    if r_start is None or r_end is None or r_start > r_end:
+        return None
+    return r_start, r_end
+
+
 def _covered_positions(state: list[_RecordFile]) -> set[int]:
     """Nachweisbar durch lesbare Records gedeckte Indexpositionen.
 
     Lücken-Semantik (M-A, siehe Modul-Docstring): unlesbare Records zählen
-    nur, wenn ihr Intervall aus der Record-Kette rekonstruierbar ist.
+    nur, wenn ihr Intervall aus der Record-Kette rekonstruierbar ist UND
+    ihr TSA-Token existiert (korruptes JSON + gelöschter Token darf nie
+    dauerhaft als "gedeckt" durchgehen).
     """
     covered: set[int] = set()
     for rf in state:
@@ -213,42 +262,39 @@ def _covered_positions(state: list[_RecordFile]) -> set[int]:
     for i, rf in enumerate(state):
         if rf.record is not None:
             continue
-        # Start: erster Record beginnt strukturell bei 0, sonst direkt
-        # hinter dem Ende des letzten lesbaren Vorgängers.
-        if i == 0:
-            r_start: int | None = 0
-        else:
-            pred_end = None
-            for j in range(i - 1, -1, -1):
-                other = state[j].record
-                if other is not None:
-                    pred_end = int(other["covers"]["end_index"])
-                    break
-            r_start = None if pred_end is None else pred_end + 1
-        # Ende: bis vor den Start des nächsten lesbaren Nachfolgers.
-        r_end: int | None = None
-        for j in range(i + 1, len(state)):
-            other = state[j].record
-            if other is not None:
-                r_end = int(other["covers"]["start_index"]) - 1
-                break
-        if r_start is not None and r_end is not None and r_start <= r_end:
-            covered.update(range(r_start, r_end + 1))
+        # Token-Existenz: ohne das Beweisstück (.tsr) ist die rekonstruierte
+        # Abdeckung unbelegbar → bewusst als Lücke behandeln (Neuabdeckung
+        # im nächsten Lauf), nicht als still gedeckt.
+        if not _token_file_for(rf.path).is_file():
+            continue
+        interval = _reconstructed_interval(state, i)
+        if interval is not None:
+            covered.update(range(interval[0], interval[1] + 1))
     return covered
 
 
 def ers_record_summary(store: ArchiveStore) -> dict:
     """ERS-Stand für CLI/VDoku/Z7 (Head-Externalisierung, M-A).
 
-    head_sha256: SHA-256 des jüngsten Record-Files (None: keine Records) —
-    der externe Vergleichswert gegen Tail-Deletion (--expect-head).
+    head_sha256: SHA-256 des jüngsten Record-Files (None: keine Records
+        ODER Head-File nicht lesbar — dann steht der Grund in head_error;
+        kein Traceback, Verbraucher müssen None handhaben).
+    head_error: Lesefehler am Head-File (z. B. PermissionError) oder None.
     readable/unreadable: Zahl der auswertbaren bzw. korrupt/unkennbar
-    übersprungenen Records (Lücken-Semantik, siehe Modul-Docstring).
+        übersprungenen Records (Lücken-Semantik, siehe Modul-Docstring).
     """
     paths = _record_paths(store)
     state = _load_record_state(store)
+    head: str | None = None
+    head_error: str | None = None
+    if paths:
+        try:
+            head = hashlib.sha256(paths[-1].read_bytes()).hexdigest()
+        except OSError as exc:
+            head_error = f"jüngster Record {paths[-1].name} nicht lesbar: {exc}"
     return {
-        "head_sha256": hashlib.sha256(paths[-1].read_bytes()).hexdigest() if paths else None,
+        "head_sha256": head,
+        "head_error": head_error,
         "record_count": len(paths),
         "readable": sum(1 for rf in state if rf.record is not None),
         "unreadable": sum(1 for rf in state if rf.record is None),
@@ -297,10 +343,16 @@ def _build_evidence_record_locked(
             return ErsResult(status="nothing_new", covers=(len(entries), len(entries) - 1))
         start = first_uncovered
         if unreadable:
+            missing_token = sum(
+                1 for rf in state if rf.record is None and not _token_file_for(rf.path).is_file()
+            )
+            parts = [f"{unreadable} unlesbare(r) Record(s) übersprungen"]
+            if missing_token:
+                parts.append(f"{missing_token} davon ohne TSA-Token (.tsr) — deren Cover gilt als Lücke")
             note = (
-                f"{unreadable} unlesbare(r) Record(s) übersprungen — Abdeckung beginnt "
-                f"bei Index {start} (Lücken-Semantik: unlesbare Records gelten nur als "
-                "gedeckt, wenn ihr Intervall aus der Record-Kette rekonstruierbar ist)."
+                "; ".join(parts) + f" — Abdeckung beginnt bei Index {start} "
+                "(Lücken-Semantik: unlesbare Records gelten nur als gedeckt, wenn ihr "
+                "Token existiert und ihr Intervall aus der Record-Kette rekonstruierbar ist)."
             )
     covered_entries = entries[start:]
     if not covered_entries:
@@ -392,33 +444,47 @@ class ErsVerification:
 class ErsVerifyReport:
     """Aggregiertes ERS-Prüfergebnis (Head-Externalisierung, M-A).
 
-    head_sha256: SHA-256 des jüngsten Record-Files (None: keine Records) —
+    head_sha256: SHA-256 des jüngsten Record-Files (None: keine Records
+        oder Head-File nicht lesbar — dann ist head_error gesetzt) —
         vom Betreiber extern ablegen und künftig mit --expect-head vergleichen.
+    head_error: Lesefehler am Head-File (z. B. PermissionError) — fail-closed
+        statt Traceback; die CLI behandelt ihn wie eine nicht bestandene Prüfung.
     readable/unreadable: auswertbare vs. korrupt/unkennbar übersprungene
         Records; unlesbare erscheinen zusätzlich als FEHLER in results.
+    unreadable_gaps: Zahl der unlesbaren Records, deren Cover als LÜCKE
+        gilt (Token fehlt oder Intervall nicht rekonstruierbar) — die CLI
+        unterscheidet damit "Lücke → Neuabdeckung im nächsten Lauf" von
+        "gedeckt-aber-flagged".
     """
 
     results: list[ErsVerification] = field(default_factory=list)
     head_sha256: str | None = None
+    head_error: str | None = None
     readable: int = 0
     unreadable: int = 0
+    unreadable_gaps: int = 0
 
     @property
     def ok(self) -> bool:
         return all(v.ok for v in self.results) and self.unreadable == 0
 
 
-def _imprint_digest_for_record(rec: dict) -> bytes | None:
-    """Imprint-Basis eines Records gemäß seiner imprint_version (None: unlesbar)."""
+def _imprint_digest_for_record(rec: dict) -> bytes:
+    """Imprint-Basis eines Records gemäß seiner imprint_version.
+
+    Raise ValueError mit klarer Meldung bei unbrauchbarer Basis (kein
+    gültiger 32-Byte-Hex-Digest für merkle_root/prev_ers_sha256) —
+    fail-closed, statt still None zu liefern und nur vom Rebuild-Check
+    des Verifizierers abhängig zu sein.
+    """
     try:
         root_bytes = bytes.fromhex(rec.get("merkle_root") or "")
-    except ValueError:
-        return None
+    except ValueError as exc:
+        raise ValueError(f"merkle_root ist kein gültiger Hex-Digest: {exc}") from exc
+    if len(root_bytes) != 32:
+        raise ValueError(f"merkle_root ergibt {len(root_bytes)} Bytes statt 32")
     if rec.get("imprint_version", 1) == IMPRINT_VERSION:
-        try:
-            return _ers_imprint_digest(root_bytes, rec.get("prev_ers_sha256"))
-        except ValueError:
-            return None
+        return _ers_imprint_digest(root_bytes, rec.get("prev_ers_sha256"))
     return root_bytes  # legacy (imprint_version 1 / ohne Feld)
 
 
@@ -441,9 +507,14 @@ def verify_evidence_records(
 
     entries = store.list_entries()
     paths = _record_paths(store)
-    report = ErsVerifyReport(
-        head_sha256=hashlib.sha256(paths[-1].read_bytes()).hexdigest() if paths else None,
-    )
+    head_sha256: str | None = None
+    head_error: str | None = None
+    if paths:
+        try:
+            head_sha256 = hashlib.sha256(paths[-1].read_bytes()).hexdigest()
+        except OSError as exc:  # z. B. PermissionError — sauberer Verify-Fehler statt Traceback
+            head_error = f"jüngster Record {paths[-1].name} nicht lesbar: {exc}"
+    report = ErsVerifyReport(head_sha256=head_sha256, head_error=head_error)
     prev_sha: str | None = None
 
     for path in paths:
@@ -505,13 +576,18 @@ def verify_evidence_records(
 
         imprint_version = rec.get("imprint_version", 1)
         digest: bytes | None
-        if imprint_version == IMPRINT_VERSION:
-            v.detail["imprint"] = "imprint-v2"
-            digest = _imprint_digest_for_record(rec)
-        elif imprint_version == 1:
-            # Bestands-Record (vor M-A): Imprint nur über den Merkle-Root.
-            v.detail["imprint"] = "legacy-imprint"
-            digest = _imprint_digest_for_record(rec)
+        if imprint_version in (IMPRINT_VERSION, 1):
+            v.detail["imprint"] = (
+                "imprint-v2" if imprint_version == IMPRINT_VERSION else "legacy-imprint"
+            )
+            try:
+                digest = _imprint_digest_for_record(rec)
+            except ValueError as exc:
+                # Fail-closed: unbrauchbare Imprint-Basis ist ein klarer
+                # Prüffehler (Längen/Hex-Verstoß), kein stiller Verzicht auf
+                # den Imprint-Abgleich.
+                digest = None
+                v.errors.append(f"Imprint-Basis unbrauchbar: {exc}")
         else:
             v.detail["imprint"] = f"unbekannt (imprint_version={imprint_version!r})"
             v.errors.append(
@@ -559,5 +635,16 @@ def verify_evidence_records(
         if v.errors:
             v.status = "failed"
         report.results.append(v)
+
+    # Lücken-Sicht auch im Verify (Token-Existenz-Semantik): unlesbare
+    # Records zählen als gedeckt nur mit Token + rekonstruierbarem Intervall —
+    # die CLI leitet daraus "Lücke → Neuabdeckung" vs. "gedeckt-aber-flagged" ab.
+    state = _load_record_state(store)
+    for i, rf in enumerate(state):
+        if rf.record is None and (
+            not _token_file_for(rf.path).is_file()
+            or _reconstructed_interval(state, i) is None
+        ):
+            report.unreadable_gaps += 1
 
     return report

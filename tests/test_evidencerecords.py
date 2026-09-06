@@ -31,6 +31,7 @@ from einvoice_archive_hub import timestamping
 from einvoice_archive_hub.cli import main as cli_main
 from einvoice_archive_hub.evidencerecords import (
     EMPTY_ERS_HEAD,
+    _ers_imprint_digest,
     build_evidence_record,
     ers_record_summary,
     leaf_hash,
@@ -294,6 +295,48 @@ class TestImprintV2:
         assert v.status == "failed"
         assert any("imprint_version" in e for e in v.errors)
 
+    def test_odd_length_root_fails_closed_with_clear_error(self, tmp_path, pki, monkeypatch):
+        """FIX: 63-Hex-Root → klarer fail-closed-Fehler an der Imprint-Basis
+        (unabhängig vom Rebuild-Check), kein stiller Verzicht auf den Abgleich."""
+        _fake_ers_request(pki, monkeypatch)
+        store = _store_with_entries(tmp_path, 1)
+        build_evidence_record(store)
+        rec_path = _record_files(store)[0]
+        rec = json.loads(rec_path.read_text())
+        rec["merkle_root"] = "c" * 63
+        rec_path.write_text(json.dumps(rec))
+
+        report = verify_evidence_records(store)
+        v = report.results[0]
+        assert v.status == "failed"
+        assert any("Imprint-Basis unbrauchbar" in e and "merkle_root" in e for e in v.errors)
+
+    def test_wrong_length_prev_fails_closed_with_clear_error(self, tmp_path, pki, monkeypatch):
+        """FIX: prev_ers_sha256 mit falscher Länge (62 Hex = 31 Bytes) →
+        fail-closed an der Imprint-Basis statt still ein kurzes prev einzubacken."""
+        _fake_ers_request(pki, monkeypatch)
+        store = _store_with_entries(tmp_path, 1)
+        build_evidence_record(store)
+        rec_path = _record_files(store)[0]
+        rec = json.loads(rec_path.read_text())
+        rec["prev_ers_sha256"] = "b" * 62
+        rec_path.write_text(json.dumps(rec))
+
+        report = verify_evidence_records(store)
+        v = report.results[0]
+        assert v.status == "failed"
+        assert any("Imprint-Basis unbrauchbar" in e and "prev_ers_sha256" in e for e in v.errors)
+
+    def test_ers_imprint_digest_rejects_wrong_lengths(self):
+        """Unit: Längen-Gate direkt an der Imprint-Basis (fail-closed)."""
+        with pytest.raises(ValueError, match="merkle_root"):
+            _ers_imprint_digest(b"x" * 31, None)
+        with pytest.raises(ValueError, match="prev_ers_sha256"):
+            _ers_imprint_digest(b"x" * 32, "zz")  # gar kein Hex
+        with pytest.raises(ValueError, match="prev_ers_sha256"):
+            _ers_imprint_digest(b"x" * 32, "a" * 62)  # 31 Bytes statt 32
+        assert len(_ers_imprint_digest(b"x" * 32, None)) == 32  # Genesis unverändert ok
+
 
 # --- M-A: Head-Externalisierung --------------------------------------------------
 
@@ -367,6 +410,30 @@ class TestHeadExternalization:
 
         rc, out = _run(["archive", "--root", str(tmp_path / "leer"), "verify", "--ers"])
         assert rc == 0 and EMPTY_ERS_HEAD in out and "extern ablegen" in out
+
+    def test_unreadable_head_is_clean_failure(self, tmp_path, pki, monkeypatch):
+        """FIX: Head-File unlesbar (chmod 000) → sauberer fail-closed-Verify
+        (Exit 1, klare Meldung), kein Traceback und kein verfälschter Leer-Head."""
+        _fake_ers_request(pki, monkeypatch)
+        store = _store_with_entries(tmp_path, 1)
+        build_evidence_record(store)
+        head_file = _record_files(store)[-1]
+        head_file.chmod(0o000)
+        try:
+            rc, out = _run(["archive", "--root", str(store.root), "verify", "--ers"])
+            assert rc == 1
+            assert "ERS-Head: NICHT LESBAR" in out and "nicht lesbar" in out
+            assert "Traceback" not in out
+            assert "Leer-Head" not in out
+
+            # Auch mit --expect-head ist kein Vergleich führbar → fail-closed (Exit 1)
+            rc, out = _run([
+                "archive", "--root", str(store.root), "verify", "--ers",
+                "--expect-head", EMPTY_ERS_HEAD,
+            ])
+            assert rc == 1 and "--expect-head" in out
+        finally:
+            head_file.chmod(0o644)
 
 
 # --- M-A: Parallel-Läufe -----------------------------------------------------------
@@ -500,8 +567,59 @@ class TestGapSemantics:
         _record_files(store)[0].write_text("kaputt")
         rc, out = _run(["archive", "--root", str(store.root), "verify", "--ers"])
         assert rc == 1
-        assert "ERS-Records: 0 lesbar, 1 unlesbar übersprungen" in out
+        # Ohne Nachfolger ist das Intervall nicht rekonstruierbar → LÜCKE
+        # (Token-Existenz allein reicht nicht, siehe Lücken-Semantik).
+        assert "ERS-Records: 0 lesbar, 1 unlesbar" in out
+        assert "1 davon gilt als LÜCKE" in out
+        assert "deckt die Lücke neu" in out
         assert "ERS-Quote: 0/1 OK" in out
+
+    def test_reconstructed_cover_requires_existing_token(self, tmp_path, pki, monkeypatch):
+        """FIX (a): korruptes JSON + VORHANDENER .tsr → das rekonstruierte
+        Intervall gilt als gedeckt (nächster Record beginnt dahinter); verify
+        flaggt den unlesbaren Record weiterhin als FEHLER (gedeckt-aber-flagged)."""
+        _fake_ers_request(pki, monkeypatch)
+        store = _store_with_entries(tmp_path, 2)
+        assert build_evidence_record(store).covers == (0, 1)      # r1: 0..1
+        for i in range(2, 4):
+            store.store(XML + f"<!--{i}-->".encode(), _FakeValidation(), filename=f"r{i}.xml", render_view=False)
+        assert build_evidence_record(store).covers == (2, 3)      # r2: 2..3
+        for i in range(4, 6):
+            store.store(XML + f"<!--{i}-->".encode(), _FakeValidation(), filename=f"r{i}.xml", render_view=False)
+        assert build_evidence_record(store).covers == (4, 5)      # r3: 4..5
+
+        rec2_path = _record_files(store)[1]
+        rec2_path.write_text("{kaputt")  # r2 korrupt, Token bleibt liegen
+        store.store(XML + b"<!--6-->", _FakeValidation(), filename="r6.xml", render_view=False)
+
+        r4 = build_evidence_record(store)
+        assert r4.ok and r4.covers == (6, 6)  # r2-Intervall [2..3] rekonstruiert + Token vorhanden
+        rc, out = _run(["archive", "--root", str(store.root), "verify", "--ers"])
+        assert rc == 1  # unlesbarer Record bleibt FEHLER
+        assert "1 unlesbar" in out and "gedeckt-aber-flagged" in out
+
+    def test_missing_token_makes_gap_not_nothing_new(self, tmp_path, pki, monkeypatch):
+        """FIX (b): korruptes JSON + GELÖSCHTER .tsr → dauerhaft 'gedeckt' ist
+        unmöglich: der nächste Lauf (ohne neue Belege!) erzeugt einen NEUEN
+        Record mit Überdeckung statt nothing_new; die Lücke ist danach weg."""
+        _fake_ers_request(pki, monkeypatch)
+        store = _store_with_entries(tmp_path, 3)
+        r1 = build_evidence_record(store)
+        assert r1.ok and r1.covers == (0, 2)
+
+        Path(r1.record_path).write_text("{kaputt")
+        (store.root / "evidencerecords" / "ers-000001.tsr").unlink()  # Beweisstück weg
+
+        r2 = build_evidence_record(store)  # KEINE neuen Belege im Archiv
+        assert r2.status == "ok"  # nicht nothing_new — die Lücke wird neu gedeckt
+        assert r2.covers == (0, 2)
+        assert r2.note and "Token" in r2.note
+        assert len(_record_files(store)) == 2
+
+        # Danach ist alles (wieder) belegt — kein Dauernichts-Neu:
+        assert build_evidence_record(store).status == "nothing_new"
+        rc, out = _run(["archive", "--root", str(store.root), "verify", "--ers"])
+        assert "1 davon gilt als LÜCKE" in out  # der Befund bleibt ehrlich ausgewiesen
 
 
 # --- Verifikation ---------------------------------------------------------------

@@ -6,19 +6,34 @@ lokalen stdlib-HTTPServer (Port 0) gefahren — kein Fremdservice, keine
 echten Zugangsdaten. Abgedeckt: Bundle (valid-only, Struktur, Manifest,
 PDF, Mandant, fehlende Blobs), Multipart-Wire-Format, Push inkl.
 Idempotenz (duplicate/skip), dry-run ohne Netz, Preflight/Exit-Codes,
-das base_url-Gate (https-Freigabe, kaputte URLs) und die Garantie, dass
+das base_url-Gate (https-Freigabe, kaputte URLs), das Redirect-Gate
+(https→http-Downgrade wird niemals still gefolgt) und die Garantie, dass
 nie Token im Push-Log landen.
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
+import ipaddress
 import json
+import ssl
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+)
+from cryptography.x509.oid import NameOID
 
+import einvoice_archive_hub.datevexport as datevexport
 from einvoice_archive_hub.cli import main
 from einvoice_archive_hub.datevexport import (
     MANIFEST_FIELDS,
@@ -614,3 +629,230 @@ def test_push_log_write_error_warns_but_does_not_abort(tmp_path, capsys):
         assert "WARNUNG" in err and "Push-Log" in err and "Doppel-Push" in err
     finally:
         srv.stop()
+
+
+# ---------- Redirect-Gate (kein stiller https→http-Downgrade) ----------
+
+
+def _self_signed_cert(tmp_path: Path) -> tuple[Path, Path]:
+    """Selbstsigniertes Server-Zertifikat (127.0.0.1) für den lokalen HTTPS-Testserver."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = tmp_path / "srv.crt", tmp_path / "srv.key"
+    cert_path.write_bytes(cert.public_bytes(Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(Encoding.PEM, PrivateFormat.TraditionalOpenSSL, NoEncryption())
+    )
+    return cert_path, key_path
+
+
+class _HttpsRedirectServer:
+    """Lokaler HTTPS-Server (Port 0, selbstsigniert): POST → 302 auf target, GET → 200."""
+
+    def __init__(self, tmp_path: Path, target: str):
+        cert_path, key_path = _self_signed_cert(tmp_path)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert_path, key_path)
+        self.requests: list[dict] = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                outer.requests.append({"method": "POST", "path": self.path})
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):  # noqa: N802
+                outer.requests.append({"method": "GET", "path": self.path})
+                payload = b'{"file": [{"name": "ok"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, fmt, *a):
+                pass
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), H)
+        self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"https://127.0.0.1:{self.port}/platform/v2"
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class _HttpTargetServer:
+    """Plain-HTTP-Empfänger (Redirect-Ziel): zeichnet jeden Request auf, antwortet 200."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def _ok(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                outer.requests.append({"method": self.command, "path": self.path})
+                payload = b'{"file": [{"name": "ok"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = _ok
+            do_POST = _ok
+
+            def log_message(self, fmt, *a):
+                pass
+
+        self.srv = HTTPServer(("127.0.0.1", 0), H)
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/platform/v2"
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+@pytest.fixture()
+def trust_any_https(monkeypatch):
+    """Injiziert einen Client-SSL-Kontext ohne Zertifikatsprüfung in den
+    Opener-Factory-Seam (``datevexport._build_opener``) — nötig für den
+    selbstsignierten lokalen HTTPS-Testserver; der Produktionspfad bleibt
+    unangetastet (Factory wird hier nur im Test ersetzt, wie _http_request)."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    def _test_opener(allow_insecure: bool):
+        return urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ctx),
+            datevexport._GatedRedirectHandler(allow_insecure=allow_insecure),
+        )
+
+    monkeypatch.setattr(datevexport, "_build_opener", _test_opener)
+
+
+def test_redirect_https_to_http_blocked_without_release(tmp_path, trust_any_https):
+    """(a) https-Server antwortet 302 auf http: OHNE Freigabe wird der Hop
+    abgelehnt (item-Fehler mit klarer Meldung) — das http-Ziel sieht NICHTS."""
+    target = _HttpTargetServer()
+    redirect_to = f"{target.base_url}/clients/{CLIENT_ID}/documents"
+    srv = _HttpsRedirectServer(tmp_path, redirect_to)
+    try:
+        store = _store(tmp_path)
+        report = push_entries(
+            store, _push_cfg(srv.base_url), TOKEN,
+            log_path=tmp_path / "log.jsonl", allow_insecure=False,
+        )
+        assert report.exit_code == 1
+        assert [i.status for i in report.items] == ["error"]
+        detail = report.items[0].detail
+        assert "Redirect-Downgrade" in detail and "nicht-HTTPS" in detail
+        assert "--insecure-base-url" in detail and redirect_to in detail
+        assert target.requests == []  # kein stiller Downgrade: Ziel nie kontaktiert
+    finally:
+        srv.stop()
+        target.stop()
+
+
+def test_redirect_https_to_http_with_release_warns_and_runs(tmp_path, trust_any_https, capsys):
+    """(a) MIT Freigabe: laute stderr-WARNUNG je Hop, dem Redirect wird
+    gefolgt (302 → GET aufs http-Ziel), der Lauf läuft durch."""
+    target = _HttpTargetServer()
+    redirect_to = f"{target.base_url}/clients/{CLIENT_ID}/documents"
+    srv = _HttpsRedirectServer(tmp_path, redirect_to)
+    try:
+        store = _store(tmp_path)
+        report = push_entries(
+            store, _push_cfg(srv.base_url), TOKEN,
+            log_path=tmp_path / "log.jsonl", allow_insecure=True,
+        )
+        assert report.exit_code == 0
+        assert [i.status for i in report.items] == ["pushed"]
+        err = capsys.readouterr().err
+        assert "WARNUNG" in err and "nicht-HTTPS" in err and redirect_to in err
+        # Der Folge-Request ist der Redirect-GET (Location wird exakt genommen)
+        assert target.requests == [{"method": "GET", "path": f"/platform/v2/clients/{CLIENT_ID}/documents"}]
+    finally:
+        srv.stop()
+        target.stop()
+
+
+def test_redirect_https_to_https_follows_normally(tmp_path, trust_any_https, capsys):
+    """(b) https→https-Redirect läuft normal: Folge-Request, keine WARNUNG."""
+    target = _HttpsRedirectServer(tmp_path, "https://example.invalid/never")
+    srv = _HttpsRedirectServer(tmp_path, f"{target.base_url}/clients/{CLIENT_ID}/documents")
+    try:
+        store = _store(tmp_path)
+        report = push_entries(
+            store, _push_cfg(srv.base_url), TOKEN,
+            log_path=tmp_path / "log.jsonl", allow_insecure=False,
+        )
+        assert report.exit_code == 0
+        assert [i.status for i in report.items] == ["pushed"]
+        assert "WARNUNG" not in capsys.readouterr().err  # https-Hop: laut
+        assert target.requests == [{"method": "GET", "path": f"/platform/v2/clients/{CLIENT_ID}/documents"}]
+    finally:
+        srv.stop()
+        target.stop()
+
+
+def test_preflight_prints_all_messages(tmp_path, monkeypatch, capsys):
+    """Kombinierte Preflight-Fehler werden ALLE ausgegeben (nicht nur der
+    erste): client_id UND document_type UND https-Gate gleichzeitig sichtbar."""
+    base = tmp_path / "base"
+    arch = ArchiveStore(base / "tenants" / "k")
+    d = VALID_XML.read_bytes()
+    arch.store(d, _FakeValidation(), business=extract_business(d), render_view=False)
+    monkeypatch.setenv("EAH_DATEV_TOKEN", TOKEN)
+
+    def _canary(*a, **kw):
+        raise AssertionError("Netz-Verbot verletzt: Preflight muss vor dem Netz abbrechen")
+
+    monkeypatch.setattr(datevexport, "_http_request", _canary)
+    (base / "tenants" / "k" / "datev.json").write_text("{}", encoding="utf-8")
+    rc = main([
+        "archive", "--root", str(base), "--tenant", "k", "export-datev", "--push",
+        "--base-url", "http://127.0.0.1:1/platform/v2",
+    ])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "client-id" in out
+    assert "document_type" in out
+    assert "kein https" in out
+    assert out.count("FEHLER:") >= 3

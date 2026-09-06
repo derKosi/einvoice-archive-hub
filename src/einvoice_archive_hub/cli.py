@@ -214,13 +214,34 @@ def _add_tenant_arg(p):
     p.add_argument(
         "--tenant", default=None, metavar="NAME",
         help="Mandant: löst das Archiv unter <root>/tenants/<NAME> auf "
-             "(isolierte Blobs/Index/Chain je Mandant). NAME darf nur "
-             "Buchstaben, Ziffern, '.', '_' und '-' enthalten. "
+             "(isolierte Blobs/Index/Chain je Mandant). NAME: 1–64 Zeichen "
+             "aus Buchstaben, Ziffern, '.', '_' und '-' — kein Pfad-Trenner, "
+             "kein führender Punkt, keine '..'-Sequenz. "
              "Alternative: EAH_TENANT — das Flag hat Vorrang.",
     )
 
 
-_TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# Hart geschlossener Name-Raum (Pfad-Traversal-Schutz für tenants_dir / tenant):
+# kein Separator, kein führender Punkt, max. 64 Zeichen; '..' wird zusätzlich
+# explizit abgelehnt (siehe _tenant_name_error).
+_TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _tenant_name_error(tenant: str) -> str | None:
+    """Fehlertext für unsichere Mandanten-Namen, sonst None.
+
+    Wird VOR jedem Dateisystem-Zugriff geprüft (Auflösung UND Lizenz-Gate):
+    'tenants_dir / tenant' folgt sonst z. B. '../evil' — deshalb gilt:
+    kein Pfad-Trenner, kein führender Punkt, keine '..'-Sequenz.
+    """
+    if not _TENANT_RE.match(tenant):
+        return (
+            f"ungültiger Mandanten-Name {tenant!r} — erlaubt sind 1–64 Zeichen aus "
+            "Buchstaben, Ziffern, '.', '_' und '-' (kein Pfad-Trenner, kein führender Punkt)"
+        )
+    if ".." in tenant:
+        return f"ungültiger Mandanten-Name {tenant!r} — '..' ist nicht erlaubt (Pfad-Traversal-Schutz)"
+    return None
 
 
 def _resolve_root(args) -> tuple[Path, int]:
@@ -244,11 +265,9 @@ def _resolve_root(args) -> tuple[Path, int]:
     tenant = args.tenant or os.environ.get("EAH_TENANT") or None
     if not tenant:
         return root_path, 0
-    if not _TENANT_RE.match(tenant):
-        print(
-            f"FEHLER: ungültiger Mandanten-Name {tenant!r} — erlaubt sind "
-            "Buchstaben, Ziffern, '.', '_' und '-' (kein Pfad-Trenner)."
-        )
+    tenant_err = _tenant_name_error(tenant)
+    if tenant_err:
+        print(f"FEHLER: {tenant_err} — kein Dateisystem-Zugriff erfolgt.")
         return root_path, 2
     tenant_root = root_path / "tenants" / tenant
     op = getattr(args, "op", None)
@@ -304,15 +323,24 @@ def _verify_timestamps_cmd(store, args) -> int:
     return 1 if counts["failed"] else 0
 
 
+# Lock-File der kritischen Gate-Sektion (Claim + Limit-Prüfung + Rollback);
+# liegt unter tenants/ — count_tenants zählt nur Verzeichnisse, das File
+# verzerrt die Mandanten-Zählung also nicht.
+GATE_LOCK_NAME = ".gate.lock"
+
+
 def _claim_new_tenant_dir(base_root: Path, tenant: str) -> bool:
     """Exklusiver Neuanlage-Claim per os.mkdir (atomar, ohne Check-then-Act-Fenster).
 
-    True = wir haben das Verzeichnis NEU angelegt (wir sind der Anleger und
-    müssen das Lizenz-Limit prüfen). False = FileExistsError — es existierte
-    bereits (Bestandsmandant → nie begrenzt). os.mkdir ist die einzige
-    portabele exklusive Dateisystem-Primitive: Der bisherige is_dir()-Check
-    hätte ein TOCTOU-Fenster, in dem zwei parallele Neuanlagen beide die
-    Limit-Prüfung gegen denselben Zählstand passieren.
+    Wird unter der kritischen Gate-Sektion (_tenant_license_gate,
+    _exclusive_file_lock) aufgerufen. True = wir haben das Verzeichnis NEU
+    angelegt (wir sind der Anleger und müssen das Lizenz-Limit prüfen).
+    False = FileExistsError — es existierte bereits (Bestandsmandant → nie
+    begrenzt); unter der Sektion kann das nur ein Bestand ODER der
+    durchgelaufene Claim eines Siegers sein, niemals ein bald zurückgerollter.
+    os.mkdir ist die einzige portabele exklusive Dateisystem-Primitive: Der
+    bisherige is_dir()-Check hätte ein TOCTOU-Fenster, in dem zwei parallele
+    Neuanlagen beide die Limit-Prüfung gegen denselben Zählstand passieren.
     """
     tenants_dir = base_root / "tenants"
     tenants_dir.mkdir(parents=True, exist_ok=True)
@@ -332,36 +360,53 @@ def _tenant_license_gate(args) -> int:
     beschreibbar (kein Lockout, keine GoBD-Verfügbarkeitsverletzung);
     Evaluationsmodus: 1 Mandant.
 
-    Ablauf: exklusiver Claim des Mandanten-Verzeichnisses (os.mkdir,
-    FileExistsError = Bestandsmandant → frei); nur der Anleger prüft das
-    Limit — gegen die Bestandsmenge VOR seinem Claim (der frische Ordner
-    zählt in der Zählung schon mit und wird abgezogen, siehe
-    check_new_tenant_claimed). Bei Limit-Überschreitung wird der frische
-    (noch leere) Ordner best-effort wieder entfernt — es bleibt kein
-    halber Mandanten-Root zurück. Rückgabe: Exit-Code (0 = ok).
+    Ablauf: Name-Validierung (Pfad-Traversal-Schutz), dann Claim + Limit-
+    Prüfung + Rollback in EINER kurzen kritischen Sektion unter derselben
+    flock-Primitiv wie store() (gobd._exclusive_file_lock, Lock-File
+    <base>/tenants/.gate.lock): Gleichnamige Racer serialisieren sich —
+    der FileExistsError-Pfad ("Bestandsmandant") sieht niemals einen
+    Claim, der noch zurückgerollt werden könnte. Bewusst KEIN TSA/kein
+    store() in der Sektion; der spätere store() nimmt seine eigene
+    Mandanten-Sperre (anderes Lock-File → kein flock-Selbst-Deadlock,
+    nichts verschachtelt). Claim selbst per os.mkdir (atomar, ohne
+    Check-then-Act-Fenster): FileExistsError = Bestandsmandant → frei;
+    nur der Anleger prüft das Limit — gegen die Bestandsmenge VOR seinem
+    Claim (der frische Ordner zählt in der Zählung schon mit und wird
+    abgezogen, siehe check_new_tenant_claimed). Bei Limit-Überschreitung
+    wird der frische (noch leere) Ordner best-effort wieder entfernt —
+    es bleibt kein halber Mandanten-Root zurück. Rückgabe: Exit-Code (0 = ok).
     """
     if getattr(args, "op", None) not in ("put", None):
         return 0  # Lese-Operationen (list/verify/…) begrenzen — nur erzeugende Pfade: put + watch (op=None)
     tenant = args.tenant or os.environ.get("EAH_TENANT") or None
     if not tenant:
         return 0
+    tenant_err = _tenant_name_error(tenant)
+    if tenant_err:
+        print(f"FEHLER: {tenant_err}")
+        return 2
     from .licensing import check_new_tenant_claimed, find_license
 
     base_root_arg = args.root or os.environ.get("EAH_ROOT")
     if not base_root_arg:
         return 0  # _resolve_root hätte ohne Root bereits mit Exit 2 abgebrochen
     base_root = Path(base_root_arg)
-    if not _claim_new_tenant_dir(base_root, tenant):
-        return 0  # Bestandsmandant — nie begrenzen
-    lic, _quelle = find_license(base_root)
-    err = check_new_tenant_claimed(base_root, lic)
-    if err:
-        try:
-            os.rmdir(base_root / "tenants" / tenant)  # best-effort; schlägt fehl, falls nicht leer
-        except OSError:
-            pass
-        print(f"FEHLER: {err}")
-        return 2
+    tenants_dir = base_root / "tenants"
+    tenants_dir.mkdir(parents=True, exist_ok=True)  # Lock-File braucht ein existierendes Verzeichnis
+    from .gobd import _exclusive_file_lock
+
+    with _exclusive_file_lock(tenants_dir / GATE_LOCK_NAME):
+        if not _claim_new_tenant_dir(base_root, tenant):
+            return 0  # Bestandsmandant — nie begrenzen
+        lic, _quelle = find_license(base_root)
+        err = check_new_tenant_claimed(base_root, lic)
+        if err:
+            try:
+                os.rmdir(tenants_dir / tenant)  # best-effort; schlägt fehl, falls nicht leer
+            except OSError:
+                pass
+            print(f"FEHLER: {err}")
+            return 2
     return 0
 
 
@@ -415,13 +460,37 @@ def _verify_ers_cmd(store, args) -> int:
                 print(f"[ERS {mark:6}] {Path(v.record).name}  ({'; '.join(v.errors[:2])})")
         failed = sum(1 for v in report.results if not v.ok)
         print(f"ERS-Quote: {len(report.results) - failed}/{len(report.results)} OK, {failed} fehlgeschlagen")
-        if report.unreadable:
-            print(
-                f"ERS-Records: {report.readable} lesbar, {report.unreadable} unlesbar übersprungen "
-                "(in der Quote als FEHLER ausgewiesen; Cover gelten als Lücke — der nächste "
-                "'eah archive ers'-Lauf deckt die Lücke)"
-            )
+        # Lücken-Semantik präzise ausweisen: unlesbare Records mit Token +
+        # rekonstruierbarem Intervall sind gedeckt (bleiben aber FEHLER);
+        # ohne Token bzw. ohne Rekonstruktion bleibt eine echte Lücke, die
+        # der nächste ers-Lauf NEU deckt (Überdeckung möglich).
+        if report.unreadable or report.unreadable_gaps:
+            if report.unreadable_gaps:
+                print(
+                    f"ERS-Records: {report.readable} lesbar, {report.unreadable} unlesbar "
+                    "(in der Quote als FEHLER ausgewiesen); "
+                    f"{report.unreadable_gaps} davon gilt als LÜCKE (TSA-Token fehlt oder "
+                    "Intervall nicht rekonstruierbar) — der nächste 'eah archive ers'-Lauf "
+                    "deckt die Lücke neu."
+                )
+            else:
+                print(
+                    f"ERS-Records: {report.readable} lesbar, {report.unreadable} unlesbar "
+                    "(in der Quote als FEHLER ausgewiesen); die betroffenen Cover sind "
+                    "aus der Kette rekonstruiert und token-gedeckt (gedeckt-aber-flagged: "
+                    "der Verify-Befund bleibt FEHLER)."
+                )
         rc = 1 if failed else 0
+
+    if report.head_error:
+        # Fail-closed: ohne lesbares Head-File ist der Lösch-Nachweis
+        # (--expect-head) nicht führbar — kein Leer-Head-Fehlbrauch, kein Traceback.
+        print(f"ERS-Head: NICHT LESBAR — {report.head_error}")
+        print(
+            "  → Zugriffsrechte des ERS-Verzeichnisses prüfen; ohne Head-Hash ist der "
+            "--expect-head-Vergleich nicht führbar."
+        )
+        return 1
 
     head = report.head_sha256 or EMPTY_ERS_HEAD
     head_kind = (
@@ -573,11 +642,20 @@ def _cmd_archive(args) -> int:
         # Head-Externalisierung: der neue Head gehört sofort extern abgelegt
         # (Tresor/Druck/Anlage zur VDoku) — nur gegen diesen Vergleichswert
         # erkennt verify --expect-head später das Löschen des Records.
-        head = ers_record_summary(store)["head_sha256"] or EMPTY_ERS_HEAD
-        print(
-            f"ERS-Head: {head} — extern ablegen (Tresor/Druck/Anlage zur VDoku); "
-            "Prüfung gegen Löschen: eah archive verify --ers --expect-head <ERS-Head>"
-        )
+        # Head-File unlesbar (z. B. Rechte) → laute Warnung statt Falsch-Ausgabe
+        # des Leer-Heads (der Record selbst wurde fehlerfrei geschrieben).
+        ers_summary = ers_record_summary(store)
+        if ers_summary.get("head_error"):
+            print(
+                f"ERS-Head: UNLESBAR ({ers_summary['head_error']}) — externer Vergleichswert "
+                "diesmal NICHT verfügbar; Zugriffsrechte prüfen und Lesen wiederholen."
+            )
+        else:
+            head = ers_summary["head_sha256"] or EMPTY_ERS_HEAD
+            print(
+                f"ERS-Head: {head} — extern ablegen (Tresor/Druck/Anlage zur VDoku); "
+                "Prüfung gegen Löschen: eah archive verify --ers --expect-head <ERS-Head>"
+            )
         return 0
 
     if args.op == "audit":
@@ -631,10 +709,13 @@ def _cmd_archive(args) -> int:
 
         # Preflight VOR dem ersten Netzaufruf: kein Teil-Push unter falschem
         # oder fehlendem Belegtyp; die base_url-Güte (https-Gate, kaputte
-        # URLs) gehört in dieselbe Phase (Exit 2).
+        # URLs) gehört in dieselbe Phase (Exit 2). ALLE Meldungen ausgeben
+        # (nicht nur die erste) — eine Korrektur soll sämtliche Lücken sehen.
         allow_insecure = bool(args.insecure_base_url) or _env_flag(INSECURE_BASE_URL_ENV)
-        for msg in preflight(cfg, entries) + base_url_preflight(cfg, allow_insecure=allow_insecure):
-            print(f"FEHLER: {msg}")
+        problems = preflight(cfg, entries) + base_url_preflight(cfg, allow_insecure=allow_insecure)
+        if problems:
+            for msg in problems:
+                print(f"FEHLER: {msg}")
             return 2
 
         token = _datev_token(args)

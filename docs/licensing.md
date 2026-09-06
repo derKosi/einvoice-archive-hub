@@ -42,6 +42,14 @@ Bestandsmenge vor seinem Claim. Daraus folgen die Grenzen:
   kann `tenants/<Name>` manuell anlegen (z. B. `mkdir -p`). Der Ordner zählt
   dann als Bestandsmandant und umgeht das Limit. Schutz ausschließlich per
   Betriebsumgebung (Dateisystem-Rechte, Compose-User) — nicht per Lizenz.
+  Bewusst weiche Semantik: **Ein existierender Ordner gilt immer als
+  Bestandsmandant und ist nie begrenzt** — auch wenn er unbeabsichtigt
+  entstanden ist. Beliebige Junk-Ordner unter `tenants/` „verbrennen"
+  Limit-Slots damit dauerhaft (`count_tenants` zählt jedes Unterverzeichnis).
+  Über die CLI angelegte Namen sind gegen Pfad-Traversale validiert
+  (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` — kein Trenner, kein führender
+  Punkt, keine `..`-Sequenz); manuell angelegte Ordner umgehen diese
+  Validierung und zählen trotzdem.
 - **Dateisystem-Semantik statt zentralem Lock**: Der Claim linearisiert die
   Neuanlage ohne globale Sperre. Rest-Risiko im Mikrosekunden-Fenster:
   Racen zwei Prozesse um *denselben* Namen, während das Limit bereits
