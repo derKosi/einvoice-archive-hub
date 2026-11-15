@@ -39,8 +39,13 @@ from pathlib import Path
 
 try:
     import fcntl  # POSIX
-except ImportError:  # Nicht-POSIX (z. B. Windows): keine exklusive Sperre verfügbar
+except ImportError:  # Nicht-POSIX (z. B. Windows)
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt  # Windows
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 
 GENESIS = "0" * 64
 DEFAULT_TSA_URL_FALLBACK = "https://freetsa.org/tsr"
@@ -123,22 +128,30 @@ _ENTRY_REQUIRED_FIELDS = frozenset(
 
 @contextmanager
 def _exclusive_file_lock(lock_path: Path, timeout: float = LOCK_TIMEOUT_S):
-    """Exklusive Dateisperre (flock) auf einem Lock-File — Grundmechanik von
+    """Exklusive Dateisperre auf einem Lock-File — Grundmechanik von
     ``ArchiveStore._archive_lock``, auch ohne Store-Objekt nutzbar (z. B.
     Mandanten-Gate in cli.py, das VOR jedem Store-Konstruktor laufen muss).
-    Nicht-POSIX → harter RuntimeError (gleiche Entscheidung wie _archive_lock).
+
+    POSIX nutzt ``fcntl.flock``; Windows fällt auf ``msvcrt.locking`` zurück.
+    Systeme ohne beide Mechanismen werfen einen harten RuntimeError.
     """
-    if fcntl is None:
+    if fcntl is None and msvcrt is None:
         raise RuntimeError(
-            "Exklusive Archiv-Sperre benötigt POSIX (fcntl.flock); "
-            "auf diesem System nicht verfügbar — Schreibzugriff wird verweigert."
+            "Exklusive Archiv-Sperre benötigt POSIX (fcntl.flock) oder "
+            "Windows (msvcrt.locking); auf diesem System nicht verfügbar — "
+            "Schreibzugriff wird verweigert."
         )
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
     try:
         deadline = time.monotonic() + timeout
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    assert msvcrt is not None
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
                 break
             except OSError as err:
                 if time.monotonic() >= deadline:
@@ -150,7 +163,12 @@ def _exclusive_file_lock(lock_path: Path, timeout: float = LOCK_TIMEOUT_S):
         try:
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            else:
+                assert msvcrt is not None
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
     finally:
         os.close(fd)
 

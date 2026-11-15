@@ -886,6 +886,12 @@ def _add_watch(p):
              "Alternative: EAH_IMAP_PASSWORD — die Datei hat Vorrang.",
     )
     p.add_argument(
+        "--imap-uid-state", action="store_true",
+        help="Fortschritt über UIDVALIDITY/UIDNEXT in imap-state.json statt "
+             "nur \\Seen-Flag (schützt vor Überspringen bei vorzeitig gelesenen Mails). "
+             "Alternative: EAH_IMAP_UID_STATE=1.",
+    )
+    p.add_argument(
         "--once", action="store_true",
         help="Genau ein Durchlauf, dann Ende (cron-/systemd-tauglich); "
              "Exit 1 wenn während des Laufs Fehler auftraten (Alert-Signal).",
@@ -982,6 +988,7 @@ def _cmd_watch(args) -> int:
             f"(erhalten: {max_attachment_mb})."
         )
         return 2
+    uid_state = bool(args.imap_uid_state or os.environ.get("EAH_IMAP_UID_STATE", "").strip() == "1")
     cfg = MailConfig(
         host=host,
         user=user,
@@ -992,6 +999,7 @@ def _cmd_watch(args) -> int:
         interval=args.imap_interval or _env_int("EAH_IMAP_INTERVAL") or 300,
         socket_timeout=socket_timeout,
         max_attachment_mb=max_attachment_mb,
+        use_uid_state=uid_state,
     )
 
     root, rc = _resolve_root(args)

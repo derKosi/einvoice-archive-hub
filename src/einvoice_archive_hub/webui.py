@@ -26,8 +26,9 @@ import html
 import json
 import re
 import sys
+import threading
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .engine import ValidationEngine
@@ -81,8 +82,8 @@ def build_server(
     access_log: bool = False,
     max_body_bytes: int = MAX_BODY_BYTES,
     license_info: License | None = None,
-) -> HTTPServer:
-    """Baut den HTTPServer (bind inklusive), startet aber noch nichts.
+) -> ThreadingHTTPServer:
+    """Baut den ThreadingHTTPServer (bind inklusive), startet aber noch nichts.
 
     Für Tests/Embedding nützlich: mit port=0 bekommt man einen freien
     Port (srv.server_address[1]) und kann serve_forever() selbst in
@@ -107,6 +108,7 @@ def build_server(
         renderer = None
 
     log_path = store.root / ACCESS_LOG_NAME
+    log_lock = threading.Lock()
 
     def _write_access_log(method: str, path: str, status: int,
                           bytes_out: int, remote: str, authed: bool) -> None:
@@ -132,8 +134,9 @@ def build_server(
                 "remote": remote,
                 "auth": authed,
             }
-            with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            line = json.dumps(rec, ensure_ascii=False) + "\n"
+            with log_lock, log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
         except OSError:  # noqa: BLE001 — Log darf den Server nie crashen
             pass
 
@@ -499,7 +502,9 @@ def build_server(
         def log_message(self, fmt, *a):  # ruhig halten
             pass
 
-    return HTTPServer((host, port), Handler)
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.daemon_threads = True
+    return srv
 
 
 def run_server(

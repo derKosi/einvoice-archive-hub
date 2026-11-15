@@ -1,0 +1,177 @@
+"""Tests für ThreadingHTTPServer + SaxonC-Locking, Windows-Lock-Fallback und IMAP-UID-State."""
+from __future__ import annotations
+
+import concurrent.futures
+import email.message
+import json
+import threading
+import types
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from einvoice_archive_hub import gobd, imapwatch
+from einvoice_archive_hub.engine import ValidationEngine
+from einvoice_archive_hub.webui import build_server
+
+REPO = Path(__file__).resolve().parents[1]
+DATA = REPO / "data" / "kosuit-testsuite"
+
+
+def test_validation_engine_thread_safe():
+    engine = ValidationEngine()
+    xml_bytes = (DATA / "01.01a-INVOICE_ubl.xml").read_bytes()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: engine.validate_bytes(xml_bytes, source="thread"), range(8)))
+
+    assert len(results) == 8
+    assert all(r.valid for r in results)
+
+
+def test_webui_uses_threading_http_server_and_serves_concurrent_requests(tmp_path):
+    root = tmp_path / "arch"
+    srv = build_server(str(root), "127.0.0.1", 0)
+    assert isinstance(srv, ThreadingHTTPServer)
+    assert srv.daemon_threads is True
+
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    port = srv.server_address[1]
+    try:
+        def _hit(path: str) -> int:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+                return resp.status
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            statuses = list(pool.map(_hit, ["/healthz", "/", "/api/entries"] * 4))
+        assert statuses == [200] * 12
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_exclusive_file_lock_msvcrt_fallback(tmp_path, monkeypatch):
+    calls: list[tuple[str, int, int]] = []
+
+    fake_msvcrt = types.SimpleNamespace(
+        LK_NBLCK=1,
+        LK_UNLCK=2,
+        locking=lambda fd, mode, nbytes: calls.append(("lock" if mode == 1 else "unlock", mode, nbytes)),
+    )
+    monkeypatch.setattr(gobd, "fcntl", None)
+    monkeypatch.setattr(gobd, "msvcrt", fake_msvcrt)
+
+    lock_file = tmp_path / "index.lock"
+    with gobd._exclusive_file_lock(lock_file, timeout=1.0):
+        assert calls == [("lock", 1, 1)]
+    assert calls == [("lock", 1, 1), ("unlock", 2, 1)]
+
+
+def test_exclusive_file_lock_msvcrt_timeout(tmp_path, monkeypatch):
+    def _always_locked(fd, mode, nbytes):
+        raise PermissionError("locked")
+
+    fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=_always_locked)
+    monkeypatch.setattr(gobd, "fcntl", None)
+    monkeypatch.setattr(gobd, "msvcrt", fake_msvcrt)
+
+    with pytest.raises(TimeoutError):
+        with gobd._exclusive_file_lock(tmp_path / "index.lock", timeout=0.05):
+            pass
+
+
+def test_exclusive_file_lock_requires_posix_or_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(gobd, "fcntl", None)
+    monkeypatch.setattr(gobd, "msvcrt", None)
+
+    with pytest.raises(RuntimeError):
+        with gobd._exclusive_file_lock(tmp_path / "index.lock", timeout=0.1):
+            pass
+
+
+class _FakeUidMailClient:
+    """Stub-MailClient für UIDVALIDITY/UIDNEXT-Tests ohne echten IMAP-Server."""
+
+    def __init__(self, uidvalidity: int, messages: dict[bytes, bytes]):
+        self._uv = uidvalidity
+        self._messages = messages
+        self.since_calls: list[int] = []
+        self.fetched: list[bytes] = []
+
+    def select(self) -> None:
+        pass
+
+    def uid_validity(self) -> int | None:
+        return self._uv
+
+    def uids_since(self, last_uid: int) -> list[bytes]:
+        self.since_calls.append(last_uid)
+        return sorted((u for u in self._messages if int(u) > last_uid), key=int)
+
+    def fetch(self, uid: bytes) -> email.message.Message | None:
+        self.fetched.append(uid)
+        raw = self._messages.get(uid)
+        if raw is None:
+            return None
+        msg = email.message.EmailMessage()
+        msg["Subject"] = f"Invoice {uid.decode()}"
+        msg.set_content("Rechnung anbei")
+        msg.add_attachment(raw, maintype="application", subtype="xml", filename=f"inv-{uid.decode()}.xml")
+        return msg
+
+    def mark_seen(self, uid: bytes) -> None:
+        pass
+
+
+def test_imap_uid_state_tracks_progress_and_resets_on_uidvalidity_change(tmp_path):
+    xml1 = (DATA / "01.01a-INVOICE_ubl.xml").read_bytes()
+    xml2 = (DATA / "01.15a-INVOICE_ubl.xml").read_bytes()
+    xml3 = (DATA / "01.03_comprehensive_test_ubl.xml").read_bytes()
+
+    cfg = imapwatch.MailConfig(
+        host="imap.example.org",
+        user="archiv@example.org",
+        password="secret",
+        mark_seen=False,
+        use_uid_state=True,
+    )
+
+    # Runde 1: UIDs 10, 12 vorhanden
+    c1 = _FakeUidMailClient(uidvalidity=1001, messages={b"10": xml1, b"12": xml2})
+    s1 = imapwatch.poll_once(cfg, tmp_path, client=c1)
+    assert s1.ok and s1.mails == 2 and s1.archived == 2
+    assert c1.since_calls == [0]
+
+    state_file = tmp_path / imapwatch.IMAP_STATE_NAME
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    key = imapwatch._mailbox_key(cfg)
+    assert state[key] == {"uidvalidity": 1001, "last_uid": 12}
+
+    # Runde 2: gleiche UIDVALIDITY, neue UID 15 → nur UID 15 wird abgeholt
+    c2 = _FakeUidMailClient(uidvalidity=1001, messages={b"10": xml1, b"12": xml2, b"15": xml3})
+    s2 = imapwatch.poll_once(cfg, tmp_path, client=c2)
+    assert s2.ok and s2.mails == 1 and s2.archived == 1
+    assert c2.since_calls == [12]
+    assert c2.fetched == [b"15"]
+
+    # Runde 3: UIDVALIDITY geändert (1001 -> 2002) → Reset auf last_uid=0
+    c3 = _FakeUidMailClient(uidvalidity=2002, messages={b"1": xml1})
+    s3 = imapwatch.poll_once(cfg, tmp_path, client=c3)
+    assert s3.ok and s3.mails == 1 and s3.archived == 1
+    assert c3.since_calls == [0]
+
+
+def test_mail_client_uids_since_filters_rfc3501_last_uid_quirk():
+    class _StubImap:
+        def uid(self, cmd, *args):
+            assert cmd == "SEARCH"
+            # Simuliert IMAP RFC 3501: bei UID 13:* und max_uid=12 liefert der Server "12"
+            return "OK", [b"10 12"]
+
+    mc = imapwatch.MailClient(imapwatch.MailConfig(host="h", user="u", password="p"))
+    mc._c = _StubImap()  # type: ignore[assignment]
+    assert mc.uids_since(12) == []
+    assert mc.uids_since(10) == [b"12"]

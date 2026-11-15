@@ -27,7 +27,10 @@ from __future__ import annotations
 import email
 import email.utils
 import imaplib
+import json
+import os
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from email.message import Message
@@ -47,6 +50,7 @@ DEFAULT_SOCKET_TIMEOUT_S = 60.0
 # Anhangs-Größenlimit in MB — bewusst wie das API-Body-Limit (MAX_BODY_BYTES
 # = 25 MB in webui.py). Größere Anhänge werden vor dem Dekodieren übersprungen.
 DEFAULT_MAX_ATTACHMENT_MB = 25.0
+IMAP_STATE_NAME = "imap-state.json"
 
 
 @dataclass
@@ -65,6 +69,8 @@ class MailConfig:
     socket_timeout: float = DEFAULT_SOCKET_TIMEOUT_S
     # Max. Anhangsgröße in MB; None = unbegrenzt (Tests/Integration).
     max_attachment_mb: float | None = DEFAULT_MAX_ATTACHMENT_MB
+    # True → UIDVALIDITY/UIDNEXT-Zustand in imap-state.json statt nur \Seen.
+    use_uid_state: bool = False
 
 
 def _decoded_size_estimate(part: Message) -> int | None:
@@ -272,6 +278,36 @@ class MailClient:
             raise RuntimeError(f"IMAP SEARCH fehlgeschlagen: {typ}")
         return (data[0] or b"").split()
 
+    def uid_validity(self) -> int | None:
+        """Liest UIDVALIDITY des aktuell selektierten Ordners (None falls unbekannt)."""
+        assert self._c is not None
+        typ, data = self._c.response("UIDVALIDITY")
+        if typ == "OK" and data and data[0]:
+            try:
+                raw = data[0].decode("ascii") if isinstance(data[0], bytes) else str(data[0])
+                return int(raw.strip())
+            except (ValueError, UnicodeDecodeError):
+                return None
+        return None
+
+    def uids_since(self, last_uid: int) -> list[bytes]:
+        """Alle UIDs strikt > last_uid (fängt RFC-3501 UID n:*-Eigenheit ab)."""
+        assert self._c is not None
+        typ, data = self._c.uid("SEARCH", f"UID {last_uid + 1}:*")
+        if typ != "OK":
+            raise RuntimeError(f"IMAP UID SEARCH fehlgeschlagen: {typ}")
+        raw_uids = (data[0] or b"").split()
+        out: list[tuple[int, bytes]] = []
+        for u in raw_uids:
+            try:
+                val = int(u)
+            except ValueError:
+                continue
+            if val > last_uid:
+                out.append((val, u))
+        out.sort(key=lambda item: item[0])
+        return [u for _, u in out]
+
     def fetch(self, uid: bytes) -> Message | None:
         assert self._c is not None
         # UIDs aus SEARCH sind Dezimal-ASCII — decode ist hier sicher.
@@ -301,8 +337,51 @@ class MailClient:
         self._c = None
 
 
+def _mailbox_key(cfg: MailConfig) -> str:
+    return f"{cfg.host}:{cfg.port}/{cfg.user}/{cfg.folder}"
+
+
+def _load_uid_state(root: Path, key: str) -> tuple[int | None, int]:
+    state_path = root / IMAP_STATE_NAME
+    if not state_path.exists():
+        return None, 0
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        entry = (data or {}).get(key) or {}
+        uv = entry.get("uidvalidity")
+        last_uid = int(entry.get("last_uid") or 0)
+        return (int(uv) if uv is not None else None), last_uid
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None, 0
+
+
+def _save_uid_state(root: Path, key: str, uidvalidity: int | None, last_uid: int) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    state_path = root / IMAP_STATE_NAME
+    data: dict = {}
+    if state_path.exists():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError, json.JSONDecodeError):
+            data = {}
+    data[key] = {"uidvalidity": uidvalidity, "last_uid": last_uid}
+    fd, tmp_name = tempfile.mkstemp(prefix=".imap-state-", suffix=".tmp", dir=str(root))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_name, state_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def poll_once(cfg: MailConfig, root: str | Path, client: MailClient | None = None) -> PollSummary:
-    """Ein Poll-Durchlauf: UNSEEN lesen, Anhänge archivieren, \\Seen setzen.
+    """Ein Poll-Durchlauf: UNSEEN (oder UIDVALIDITY/UIDNEXT) lesen, Anhänge archivieren.
 
     IMAP-Fehler werden nicht abgefangen (watch()/Aufrufer entscheidet über
     Retry) — Einzel-Mail-Fehler landen in summary.errors.
@@ -313,13 +392,30 @@ def poll_once(cfg: MailConfig, root: str | Path, client: MailClient | None = Non
         client.connect()
     assert client is not None
     summary = PollSummary()
+    root_path = Path(root)
+    mb_key = _mailbox_key(cfg)
+    cur_uv: int | None = None
+    prev_uv: int | None = None
+    last_uid = 0
+    max_uid = 0
     try:
         client.select()
+        if cfg.use_uid_state:
+            cur_uv = client.uid_validity()
+            prev_uv, last_uid = _load_uid_state(root_path, mb_key)
+            if prev_uv is not None and cur_uv is not None and cur_uv != prev_uv:
+                _log(f"UIDVALIDITY geändert ({prev_uv} → {cur_uv}) — setze UID-Fortschritt zurück")
+                last_uid = 0
+            max_uid = last_uid
+            target_uids = client.uids_since(last_uid)
+        else:
+            target_uids = client.unseen_uids()
+
         # known_shas EINMAL pro Poll-Zyklus laden und an alle Mails der Runde
         # teilen (O(N) statt O(N·M) Index-Lesungen); lazy — Mails ohne
         # anhängige Rechnungs-Anhänge verursachen keine Lesung.
         known_shas: set[str] | None = None
-        for uid in client.unseen_uids():
+        for uid in target_uids:
             summary.mails += 1
             try:
                 msg = client.fetch(uid)
@@ -335,8 +431,8 @@ def poll_once(cfg: MailConfig, root: str | Path, client: MailClient | None = Non
                             _log(f"Mail {uid.decode()}: keine XML/PDF-Anhänge — übersprungen")
                     else:
                         if known_shas is None:
-                            known_shas = _load_known_shas(Path(root))
-                        for r in ingest_parts(Path(root), parts, known_shas=known_shas):
+                            known_shas = _load_known_shas(root_path)
+                        for r in ingest_parts(root_path, parts, known_shas=known_shas):
                             if r["status"] == "ok":
                                 summary.archived += 1
                                 if not r["valid"]:
@@ -352,11 +448,20 @@ def poll_once(cfg: MailConfig, root: str | Path, client: MailClient | None = Non
                                 summary.errors.append(f"{r['filename']}: {r.get('detail', r['status'])}")
             except Exception as exc:  # noqa: BLE001 — Einzel-Mail-Fehler killt den Poll nicht
                 summary.errors.append(f"Mail {uid.decode()}: {exc}")
+            if cfg.use_uid_state:
+                try:
+                    uid_int = int(uid)
+                    if uid_int > max_uid:
+                        max_uid = uid_int
+                except ValueError:
+                    pass
             if cfg.mark_seen:
                 try:
                     client.mark_seen(uid)
                 except Exception as exc:  # noqa: BLE001 — Flag-Fehler ≠ Verarbeitungsfehler
                     summary.errors.append(f"Mail {uid.decode()}: \\Seen nicht setzbar ({exc})")
+        if cfg.use_uid_state and (max_uid != last_uid or cur_uv != prev_uv):
+            _save_uid_state(root_path, mb_key, cur_uv, max_uid)
     finally:
         if own:
             client.close()
