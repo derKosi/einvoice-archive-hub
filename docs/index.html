@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>einvoice-archive-hub — XML-natives E-Rechnungsarchiv (GoBD &amp; XRechnung 3.0.2)</title>
+  <meta
+    name="description"
+    content="XML-natives, GoBD-konformes E-Rechnungsarchiv für XRechnung 3.0.2, EN16931 & ZUGFeRD. KoSIT-äquivalente Validierung ohne Java, RFC-3161 Zeitstempel, Docker-ready."
+  />
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #121932;
+      --surface-2: #192347;
+      --text: #eef2ff;
+      --muted: #a6b1d0;
+      --accent: #4f8cff;
+      --accent-2: #22c55e;
+      --border: rgba(255, 255, 255, 0.1);
+      --code-bg: #080c18;
+      --radius: 14px;
+      --maxw: 1120px;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at 20% 0%, #17234a 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    .container {
+      max-width: var(--maxw);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    header {
+      padding: 20px 0;
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
+
+    .brand span {
+      color: var(--accent);
+    }
+
+    .nav-links {
+      display: flex;
+      gap: 20px;
+      flex-wrap: wrap;
+      font-size: 0.94rem;
+    }
+
+    .nav-links a {
+      color: var(--muted);
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .hero {
+      padding: 72px 0 56px;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(79, 140, 255, 0.15);
+      border: 1px solid rgba(79, 140, 255, 0.35);
+      color: #a8c7ff;
+      font-size: 0.85rem;
+      font-weight: 600;
+      margin-bottom: 18px;
+    }
+
+    h1 {
+      font-size: clamp(2rem, 4.2vw, 3.25rem);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      margin: 0 0 18px;
+      max-width: 820px;
+    }
+
+    .lead {
+      font-size: 1.15rem;
+      color: var(--muted);
+      max-width: 720px;
+      margin: 0 0 30px;
+    }
+
+    .cta-row {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-bottom: 42px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px 20px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.96rem;
+      border: 1px solid transparent;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+    }
+
+    .btn-primary:hover {
+      background: #3c7af0;
+      text-decoration: none;
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-2);
+      text-decoration: none;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+    }
+
+    .stat {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+
+    .stat strong {
+      display: block;
+      font-size: 1.45rem;
+      color: #fff;
+      margin-bottom: 4px;
+    }
+
+    .stat span {
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+
+    section {
+      padding: 46px 0;
+      border-top: 1px solid var(--border);
+    }
+
+    h2 {
+      font-size: 1.7rem;
+      letter-spacing: -0.02em;
+      margin: 0 0 10px;
+    }
+
+    .section-intro {
+      color: var(--muted);
+      max-width: 720px;
+      margin: 0 0 28px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 18px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 1.1rem;
+    }
+
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    .code-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 18px;
+    }
+
+    pre {
+      margin: 0;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88rem;
+      line-height: 1.5;
+      color: #d6e2ff;
+    }
+
+    .pill-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 16px;
+    }
+
+    .pill {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    footer {
+      padding: 36px 0 54px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .footer-row {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <div class="brand">einvoice-<span>archive-hub</span></div>
+      <nav class="nav-links">
+        <a href="#problem">Warum XML-nativ</a>
+        <a href="#features">Funktionen</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#audiences">Zielgruppen</a>
+        <a href="blog/de.html">Blog (4 Sprachen)</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" style="border-top: none;">
+      <div class="container">
+        <div class="badge">XRechnung 3.0.2 &middot; EN16931 &middot; ZUGFeRD &middot; GoBD &middot; Ohne Java</div>
+        <h1>Das XML-native E-Rechnungsarchiv für Prüfung, Beweiswert und Export.</h1>
+        <p class="lead">
+          Bei der E-Rechnungspflicht prüft das Finanzamt gegen Strukturdaten — nicht gegen ein
+          gerendertes PDF. <strong>einvoice-archive-hub</strong> validiert nach KoSIT-Maßstäben
+          (ohne JVM), archiviert das Original-XML in einer append-only GoBD-Hash-Chain und liefert
+          Z7/GDPdU- sowie DATEV-Exporte aus einer Hand.
+        </p>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#quickstart">In 60 Sekunden starten</a>
+          <a class="btn btn-secondary" href="../examples/README.md">CI/CD &amp; API-Beispiele</a>
+          <a class="btn btn-secondary" href="deploy-docker.md">Docker On-Prem Guide</a>
+        </div>
+
+        <div class="stats">
+          <div class="stat">
+            <strong>~7.000 Belege/min</strong>
+            <span>Benchmarked ohne Java (SaxonC-HE + lxml)</span>
+          </div>
+          <div class="stat">
+            <strong>0 JVM / 100 % Deterministisch</strong>
+            <span>Regelbasiert (XSD + Schematron), keine Blackbox-KI</span>
+          </div>
+          <div class="stat">
+            <strong>GoBD + RFC 3161</strong>
+            <span>Append-only SHA-256 Chain, TSA, OCSP/CRL &amp; Evidence Records</span>
+          </div>
+          <div class="stat">
+            <strong>CLI, HTTP, SDK &amp; Docker</strong>
+            <span>Python, .NET, Node, Go, PHP &amp; GitHub Actions</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="problem">
+      <div class="container">
+        <h2>Warum PDF-Archivierung nicht mehr reicht</h2>
+        <p class="section-intro">
+          Eine E-Rechnung nach EN16931 ist rechtlich gesehen das strukturierte XML — das Sichtbild
+          dient nur der Lesbarkeit. Wer nur ein PDF speichert, verliert genau die Daten, gegen die
+          Betriebsprüfung und Vorsteuerabzug geprüft werden.
+        </p>
+        <div class="grid-3">
+          <div class="card">
+            <h3>1. Original-XML als Beweisträger</h3>
+            <p>
+              Sowohl direkte UBL/CII-XMLs als auch ZUGFeRD-PDF/A-3-Container werden zerlegt; das
+              Original-XML wird unverändert per SHA-256 gehasht und revisionssicher abgelegt.
+            </p>
+          </div>
+          <div class="card">
+            <h3>2. KoSIT-Logik ohne Java-Ballast</h3>
+            <p>
+              XSD-Schema-Prüfung über <code>lxml</code> und Schematron-Regeln über
+              <code>saxonche</code> — identisches Severity-Modell (Fehler vs. Warnung), aber als
+              schlanker Python-/Docker-Prozess.
+            </p>
+          </div>
+          <div class="card">
+            <h3>3. Hilfestellung statt kryptischer Codes</h3>
+            <p>
+              <code>eah archive explain</code> übersetzt technische Findings in Klartext, erkennt
+              häufige Fallstricke (z. B. fehlende Positionsbeträge oder mehrere Skonti) und erzeugt
+              direktes Feedback für den Rechnungssteller.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="container">
+        <h2>Alles für Produktion, Prüfung &amp; Automation</h2>
+        <p class="section-intro">
+          Entwickelt für nachvollziehbare Betriebsprüfungen und einfache Integration in bestehende
+          Systeme.
+        </p>
+        <div class="grid-3">
+          <div class="card">
+            <h3>GoBD Hash-Chain &amp; TSA</h3>
+            <p>
+              Append-only JSONL-Index mit Entry-Hash-Verkettung, optionalen RFC-3161-Zeitstempeln,
+              OCSP/CRL-Statusprüfung und TR-ESOR-inspirierten Evidence Records.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Z7/GDPdU &amp; DATEV</h3>
+            <p>
+              Prüfer-Export nach GDPdU/Z7 sowie valid-only Weiterleitung an DATEV
+              (<code>accounting:documents</code>) mit append-only Push-Log und Duplikat-Erkennung.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Mandanten, Webhooks &amp; IMAP</h3>
+            <p>
+              Vollständig isolierte Mandanten-Roots (<code>/t/&lt;tenant&gt;/...</code>), fail-open
+              HMAC-Webhooks, IMAP-Postfach-Ingest (Polling &amp; IDLE) und Prometheus <code>/metrics</code>.
+            </p>
+          </div>
+        </div>
+
+        <div class="pill-list">
+          <span class="pill">Offizieller KoSIT-Viewer integriert</span>
+          <span class="pill">Verfahrensdokumentation (<code>eah archive vdoku</code>)</span>
+          <span class="pill">CI/CD Exit-Code Gate (0 = ok, 1 = invalid)</span>
+          <span class="pill">Ed25519 Offline-Lizenz (nicht-brickend)</span>
+          <span class="pill">.NET Bindings inklusive</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <div class="container">
+        <h2>Quickstart: CLI, CI/CD &amp; HTTP API</h2>
+        <p class="section-intro">
+          Lokal testen, in die Build-Pipeline hängen oder als HTTP-Service per Docker Compose
+          ausrollen.
+        </p>
+        <div class="code-grid">
+          <div>
+            <h3>CLI &amp; CI/CD-Gate</h3>
+            <pre><code>pip install -e '.[dev]'
+python3 scripts/vendor_resources.py
+
+# Einzelprüfung (Exit 1 bei ungültigem Beleg)
+eah validate rechnung.xml --json
+
+# GoBD-Archivierung + Erklärung
+eah archive --root ./archiv put rechnung.xml
+eah archive --root ./archiv verify --deep
+eah archive --root ./archiv explain &lt;doc_id&gt;</code></pre>
+          </div>
+          <div>
+            <h3>HTTP-Service &amp; Docker</h3>
+            <pre><code># Service mit Web-UI, API &amp; /metrics starten
+eah serve --root ./archiv --port 8731
+
+# Per curl validieren &amp; archivieren
+curl -X POST http://127.0.0.1:8731/api/ingest \
+  -H "Content-Type: application/xml" \
+  --data-binary @rechnung.xml
+
+# Oder direkt produktiv per Docker Compose:
+docker compose up -d</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="audiences">
+      <div class="container">
+        <h2>Für wen ist einvoice-archive-hub gebaut?</h2>
+        <div class="grid-3">
+          <div class="card">
+            <h3>ERP- &amp; SaaS-Hersteller</h3>
+            <p>
+              Einbetten als Validierungs- und Archiv-Sidecar über HTTP-API, Python-SDK oder .NET —
+              inklusive Mandantentrennung und Webhooks.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Steuerkanzleien &amp; Buchhaltung</h3>
+            <p>
+              Eingehende XML- und ZUGFeRD-Rechnungen automatisch per IMAP einsammeln, verständlich
+              prüfen und sauber Richtung DATEV übergeben.
+            </p>
+          </div>
+          <div class="card">
+            <h3>KMU &amp; DevOps-Teams</h3>
+            <p>
+              Rechnungen schon in der CI/CD-Pipeline vor dem Release prüfen und ein schlankes,
+              selbst gehostetes GoBD-Archiv ohne Java-Stack betreiben.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-row">
+      <div>einvoice-archive-hub (v0.5.0) &middot; MIT-Lizenz (KoSIT-Ressourcen gemäß NOTICE.md)</div>
+      <div>
+        <a href="../README.md">README</a> &middot;
+        <a href="benchmark-results.md">Benchmarks</a> &middot;
+        <a href="datev-export.md">DATEV</a> &middot;
+        <a href="licensing.md">Lizenzmodell</a> &middot;
+        <a href="blog/de.md">Blog</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

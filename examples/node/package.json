@@ -1,0 +1,13 @@
+{
+  "name": "einvoice-archive-hub-node-example",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Node.js (>=18) example for einvoice-archive-hub HTTP API",
+  "scripts": {
+    "start": "node ingest.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

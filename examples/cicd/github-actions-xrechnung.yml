@@ -1,0 +1,39 @@
+name: XRechnung CI/CD Gate
+
+on:
+  pull_request:
+    paths:
+      - "invoices/**"
+      - "fixtures/**"
+  push:
+    branches: [main]
+
+jobs:
+  validate-xrechnung:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install einvoice-archive-hub
+        run: pip install einvoice-archive-hub
+
+      - name: Fetch KoSIT / XRechnung validation resources
+        run: python3 -m einvoice_archive_hub.scripts.vendor_resources || python3 scripts/vendor_resources.py
+
+      - name: Validate XML invoices (Exit 1 on any invalid invoice)
+        run: |
+          eah validate fixtures/*.xml --json > validation-report.json
+          cat validation-report.json
+
+      - name: Upload validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xrechnung-validation-report
+          path: validation-report.json
