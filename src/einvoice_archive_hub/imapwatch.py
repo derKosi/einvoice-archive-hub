@@ -29,6 +29,7 @@ import email.utils
 import imaplib
 import json
 import os
+import select
 import sys
 import tempfile
 import time
@@ -71,6 +72,8 @@ class MailConfig:
     max_attachment_mb: float | None = DEFAULT_MAX_ATTACHMENT_MB
     # True → UIDVALIDITY/UIDNEXT-Zustand in imap-state.json statt nur \Seen.
     use_uid_state: bool = False
+    # True → IMAP IDLE (RFC 2177) statt blindem time.sleep() zwischen Polls.
+    use_idle: bool = False
 
 
 def _decoded_size_estimate(part: Message) -> int | None:
@@ -323,6 +326,38 @@ class MailClient:
         assert self._c is not None
         self._c.uid("STORE", uid.decode("ascii"), "+FLAGS", "(\\Seen)")
 
+    def supports_idle(self) -> bool:
+        """True, wenn der IMAP-Server RFC-2177 IDLE als Capability meldet."""
+        if self._c is None:
+            return False
+        caps = getattr(self._c, "capabilities", ()) or ()
+        return any(
+            (c.decode("ascii", errors="ignore") if isinstance(c, bytes) else str(c)).upper() == "IDLE"
+            for c in caps
+        )
+
+    def idle_wait(self, timeout: float = 300.0) -> bool:
+        """Wartet per IMAP IDLE auf neue Nachrichten (True) oder Timeout (False)."""
+        assert self._c is not None
+        tag = self._c._new_tag()  # type: ignore[attr-defined]
+        tag_bytes = tag if isinstance(tag, bytes) else str(tag).encode("ascii")
+        self._c.send(tag_bytes + b" IDLE\r\n")
+        cont = self._c.readline()
+        if not cont.startswith(b"+"):
+            raise RuntimeError(f"IMAP IDLE abgelehnt: {cont!r}")
+        sock = self._c.socket()
+        rlist, _, _ = select.select([sock], [], [], max(1.0, float(timeout)))
+        pushed = bool(rlist)
+        if pushed:
+            # Mindestens eine untagged Push-Zeile (z. B. * 3 EXISTS) konsumieren
+            self._c.readline()
+        self._c.send(b"DONE\r\n")
+        while True:
+            line = self._c.readline()
+            if not line or line.startswith(tag_bytes):
+                break
+        return pushed
+
     def close(self) -> None:
         if self._c is None:
             return
@@ -469,21 +504,28 @@ def poll_once(cfg: MailConfig, root: str | Path, client: MailClient | None = Non
 
 
 def watch(cfg: MailConfig, root: str | Path, once: bool = False) -> int:
-    """Dauerbetrieb (Polling) oder Einzeldurchlauf (--once → cron-tauglich).
+    """Dauerbetrieb (Polling oder IMAP IDLE) oder Einzeldurchlauf (--once).
 
     Fail-open: Ein fehlgeschlagener Durchlauf wird geloggt und (im
     Dauerbetrieb) im nächsten Intervall erneut versucht. Exit-Codes bei
     --once: 0 = Lauf ohne Fehler, 1 = es gab Fehler (Alert-Signal).
     """
     tls_note = "TLS" if cfg.use_tls else "ohne TLS"
+    mode_note = "IDLE" if (cfg.use_idle and not once) else f"Intervall {cfg.interval}s"
     print(
         f"IMAP-Watcher: {cfg.user}@{cfg.host}:{cfg.port}/{cfg.folder} ({tls_note}), "
-        f"Intervall {cfg.interval}s → Archiv {root}"
+        f"{mode_note} → Archiv {root}"
         + ("  (Einzellauf)" if once else "")
     )
     while True:
+        client: MailClient | None = None
         try:
-            s = poll_once(cfg, root)
+            if cfg.use_idle and not once:
+                client = MailClient(cfg)
+                client.connect()
+                s = poll_once(cfg, root, client=client)
+            else:
+                s = poll_once(cfg, root)
             if s.mails or s.errors:
                 _log(
                     f"Durchlauf: {s.mails} Mail(s), {s.archived} archiviert "
@@ -493,12 +535,19 @@ def watch(cfg: MailConfig, root: str | Path, once: bool = False) -> int:
                 _log(f"FEHLER: {err}")
             if once:
                 return 0 if s.ok else 1
+            if client is not None and client.supports_idle():
+                # RFC 2177 empfiehlt max. 29 Minuten pro IDLE-Befehl
+                client.idle_wait(timeout=min(float(max(MIN_POLL_INTERVAL_S, cfg.interval)), 1740.0))
+                continue
         except KeyboardInterrupt:
             return 0
         except Exception as exc:  # noqa: BLE001 — Netz/Störungen beenden den Betrieb nicht
             _log(f"FEHLER beim Pollen: {exc}")
             if once:
                 return 1
+        finally:
+            if client is not None:
+                client.close()
         time.sleep(max(MIN_POLL_INTERVAL_S, cfg.interval))
 
 

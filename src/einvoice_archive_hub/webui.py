@@ -24,11 +24,13 @@ from __future__ import annotations
 import hmac
 import html
 import json
+import os
 import re
 import sys
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .engine import ValidationEngine
@@ -40,6 +42,7 @@ from .licensing import License
 # Content-Length-Header und kappen zusätzlich das tatsächliche Lesen.
 MAX_BODY_BYTES = 25 * 1024 * 1024
 ACCESS_LOG_NAME = "access-log.jsonl"
+_TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def _esc(v) -> str:
@@ -82,6 +85,7 @@ def build_server(
     access_log: bool = False,
     max_body_bytes: int = MAX_BODY_BYTES,
     license_info: License | None = None,
+    multi_tenant: bool = False,
 ) -> ThreadingHTTPServer:
     """Baut den ThreadingHTTPServer (bind inklusive), startet aber noch nichts.
 
@@ -91,14 +95,63 @@ def build_server(
 
     license_info: None → Lizenzstatus wird hier aus EAH_LICENSE bzw.
     <root>/license.txt aufgelöst (fail-open, siehe licensing.py).
+    multi_tenant: True → dynamisches Routing unter /t/<tenant>/... auf
+    isolierte Archive unter <root>/tenants/<tenant>/ (inkl. Lizenz-Gate
+    bei Mandanten-Neuanlage).
     """
-    from .licensing import find_license
+    from .gobd import _exclusive_file_lock
+    from .licensing import check_new_tenant_claimed, find_license
 
     resolved_license = license_info or find_license(root)[0]
     license_status = resolved_license.status if resolved_license else "none"
     license_badge = _license_badge(resolved_license)
 
-    store = ArchiveStore(root)
+    base_root = Path(root)
+    store = None if multi_tenant else ArchiveStore(root)
+    tenant_stores: dict[str, ArchiveStore] = {}
+    stores_lock = threading.Lock()
+
+    def _resolve_tenant_store(
+        tenant: str, *, create: bool = False
+    ) -> tuple[ArchiveStore | None, int, str | None]:
+        if not _TENANT_RE.match(tenant) or ".." in tenant:
+            return None, 400, f"Ungültiger Mandanten-Name {tenant!r}"
+        tenants_dir = base_root / "tenants"
+        tenant_dir = tenants_dir / tenant
+        if not tenant_dir.is_dir():
+            if not create:
+                return None, 404, f"Mandant {tenant!r} nicht gefunden"
+            tenants_dir.mkdir(parents=True, exist_ok=True)
+            with _exclusive_file_lock(tenants_dir / ".gate.lock"):
+                if not tenant_dir.is_dir():
+                    try:
+                        os.mkdir(tenant_dir)
+                    except FileExistsError:
+                        pass
+                    else:
+                        deny = check_new_tenant_claimed(base_root, resolved_license)
+                        if deny:
+                            try:
+                                os.rmdir(tenant_dir)
+                            except OSError:
+                                pass
+                            return None, 403, deny
+        with stores_lock:
+            s = tenant_stores.get(tenant)
+            if s is None:
+                s = ArchiveStore(tenant_dir)
+                tenant_stores[tenant] = s
+            return s, 200, None
+
+    def _list_tenants() -> list[str]:
+        tenants_dir = base_root / "tenants"
+        if not tenants_dir.is_dir():
+            return []
+        return sorted(
+            p.name for p in tenants_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and _TENANT_RE.match(p.name)
+        )
+
     engine = ValidationEngine()
     try:
         from .viewer import HtmlRenderer
@@ -107,7 +160,7 @@ def build_server(
     except FileNotFoundError:
         renderer = None
 
-    log_path = store.root / ACCESS_LOG_NAME
+    log_path = (base_root if multi_tenant else store.root) / ACCESS_LOG_NAME  # type: ignore[union-attr]
     log_lock = threading.Lock()
     metrics_lock = threading.Lock()
     http_requests: dict[tuple[str, int], int] = {}
@@ -247,9 +300,12 @@ def build_server(
             # vollständig hinter dem Auth-Gate.
             if u.path == "/healthz":
                 self._authed = bool(token) and self._authorized()
+                payload: dict[str, object] = {"status": "ok", "license": license_status}
+                if multi_tenant:
+                    payload["multi_tenant"] = True
                 self._send(
                     200,
-                    json.dumps({"status": "ok", "license": license_status}).encode("utf-8"),
+                    json.dumps(payload).encode("utf-8"),
                     "application/json",
                 )
                 return
@@ -258,16 +314,55 @@ def build_server(
                 self._send_unauthorized()
                 return
             self._authed = bool(token)
-            parts = u.path.strip("/").split("/")
+
+            req_path = u.path
+            prefix = ""
+            active_store = store
+            if multi_tenant:
+                if req_path in ("", "/"):
+                    tenants = _list_tenants()
+                    items = "".join(
+                        f"<li><a href=\"/t/{_esc(t)}/\">{_esc(t)}</a></li>" for t in tenants
+                    ) or "<li><em>Noch keine Mandanten angelegt.</em></li>"
+                    html_page = (
+                        "<!doctype html><html lang='de'><meta charset='utf-8'>"
+                        "<title>Mandanten-Übersicht — E-Rechnungsarchiv</title>"
+                        "<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem}</style>"
+                        f"<h1>Mandanten ({len(tenants)})</h1>{license_badge}<ul>{items}</ul></html>"
+                    )
+                    self._send(200, html_page.encode("utf-8"))
+                    return
+                if req_path == "/api/tenants":
+                    self._send(
+                        200,
+                        json.dumps({"tenants": _list_tenants()}, ensure_ascii=False).encode("utf-8"),
+                        "application/json",
+                    )
+                    return
+                if req_path.startswith("/t/"):
+                    rest = req_path[3:]
+                    tenant, _, sub = rest.partition("/")
+                    active_store, err_code, err_msg = _resolve_tenant_store(tenant, create=False)
+                    if active_store is None:
+                        self._send(err_code, _error_page(err_msg or "Fehler"))
+                        return
+                    prefix = f"/t/{tenant}"
+                    req_path = "/" + sub if sub else "/"
+                else:
+                    self._send(404, _error_page("Nicht gefunden (Multi-Tenant: /t/<mandant>/…)"))
+                    return
+
+            assert active_store is not None
+            parts = req_path.strip("/").split("/")
             qs = parse_qs(u.query)
 
-            if u.path == "/metrics":
+            if req_path == "/metrics":
                 from .webhooks import pending_deliveries
 
-                entries = store.list_entries()
+                entries = active_store.list_entries()
                 valid_count = sum(1 for e in entries if e.valid)
                 invalid_count = len(entries) - valid_count
-                pending_wh = len(pending_deliveries(root))
+                pending_wh = len(pending_deliveries(str(active_store.root)))
                 with metrics_lock:
                     req_snapshot = sorted(http_requests.items())
                 lines = [
@@ -287,10 +382,10 @@ def build_server(
                 self._send(200, body, "text/plain; version=0.0.4; charset=utf-8")
                 return
 
-            if u.path in ("", "/"):
+            if req_path in ("", "/"):
                 f = self._filters(qs)
-                entries = self._apply_filters(store.list_entries(), f)
-                total = len(store.list_entries())
+                entries = self._apply_filters(active_store.list_entries(), f)
+                total = len(active_store.list_entries())
 
                 if not total:
                     body_rows = (
@@ -305,8 +400,8 @@ def build_server(
                     for e in entries:
                         b = e.business or {}
                         view = b.get("view")
-                        link = f'<a href="/doc/{_esc(e.doc_id)}">ansehen</a>' if view else "—"
-                        detail = f'<a href="/entry/{_esc(e.doc_id)}">Details</a>'
+                        link = f'<a href="{_esc(prefix)}/doc/{_esc(e.doc_id)}">ansehen</a>' if view else "—"
+                        detail = f'<a href="{_esc(prefix)}/entry/{_esc(e.doc_id)}">Details</a>'
                         rows.append(
                             f"<tr><td><code>{_esc(e.doc_id)}</code></td>"
                             f"<td>{_esc(b.get('issue_date'))}</td>"
@@ -334,7 +429,7 @@ def build_server(
                 return
 
             if parts[0] == "entry" and len(parts) == 2:
-                entry = next((e for e in store.list_entries() if e.doc_id == parts[1]), None)
+                entry = next((e for e in active_store.list_entries() if e.doc_id == parts[1]), None)
                 if not entry:
                     self._send(404, _error_page("Eintrag nicht gefunden"), )
                     return
@@ -351,15 +446,15 @@ def build_server(
                     f"<tr><th>aufgenommen</th><td>{_esc(entry.received_at)}</td></tr>"
                     f"<tr><th>validierung</th><td>{'<span class=ok>OK</span>' if entry.valid else '<span class=bad>FEHLER</span>'} ({entry.finding_count} Findings)</td></tr>"
                 )
-                blob_link = f"<p><a href=\"/blob/{entry.sha256}.xml\">Original-XML herunterladen</a></p>" if store.get_blob(entry.sha256) else ""
+                blob_link = f"<p><a href=\"{_esc(prefix)}/blob/{entry.sha256}.xml\">Original-XML herunterladen</a></p>" if active_store.get_blob(entry.sha256) else ""
                 page = _ENTRY_PAGE.replace("{{rows}}", meta + biz_rows).replace("{{doc_id}}", _esc(entry.doc_id)).replace("{{blob_link}}", blob_link)
                 self._send(200, page.encode("utf-8"))
                 return
 
             if parts[0] == "doc" and len(parts) == 2:
-                for e in store.list_entries():
+                for e in active_store.list_entries():
                     if e.doc_id == parts[1] and (e.business or {}).get("view"):
-                        p = store.root / e.business["view"]
+                        p = active_store.root / e.business["view"]
                         if p.exists():
                             self._send(200, p.read_bytes())
                             return
@@ -368,14 +463,14 @@ def build_server(
 
             if parts[0] == "blob" and len(parts) == 2:
                 sha = parts[1].removesuffix(".xml")
-                blob = store.get_blob(sha)
+                blob = active_store.get_blob(sha)
                 if blob:
                     self._send(200, blob, "application/xml; charset=utf-8")
                     return
                 self._send(404, b"not found")
                 return
 
-            if u.path == "/api/entries":
+            if req_path == "/api/entries":
                 f = self._filters(qs)
                 data = [
                     {
@@ -386,7 +481,7 @@ def build_server(
                         "business": e.business,
                         "entry_hash": e.entry_hash,
                     }
-                    for e in self._apply_filters(store.list_entries(), f)
+                    for e in self._apply_filters(active_store.list_entries(), f)
                 ]
                 self._send(200, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"), "application/json")
                 return
@@ -412,7 +507,16 @@ def build_server(
                 )
                 return
 
-            if u.path == "/api/validate":
+            post_path = u.path
+            post_prefix = ""
+            post_tenant: str | None = None
+            if multi_tenant and post_path.startswith("/t/"):
+                rest = post_path[3:]
+                post_tenant, _, sub = rest.partition("/")
+                post_prefix = f"/t/{post_tenant}"
+                post_path = "/" + sub if sub else "/"
+
+            if post_path == "/api/validate":
                 """Validate-only: prüft ohne zu archivieren (Sende-Preview, CI-Gate)."""
                 if not body:
                     self._send(400, json.dumps({"error": "leerer Body"}).encode(), "application/json")
@@ -451,9 +555,20 @@ def build_server(
                 )
                 return
 
-            if u.path != "/api/ingest":
+            if post_path != "/api/ingest":
                 self._send(404, b"not found")
                 return
+            if multi_tenant:
+                if not post_tenant:
+                    self._send(404, json.dumps({"error": "Multi-Tenant: /t/<mandant>/api/ingest verwenden"}).encode(), "application/json")
+                    return
+                active_store, err_code, err_msg = _resolve_tenant_store(post_tenant, create=True)
+                if active_store is None:
+                    self._send(err_code, json.dumps({"error": err_msg}, ensure_ascii=False).encode("utf-8"), "application/json")
+                    return
+            else:
+                active_store = store
+            assert active_store is not None
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
             if not body:
                 self._send(400, json.dumps({"error": "leerer Body"}).encode(), "application/json")
@@ -494,8 +609,8 @@ def build_server(
                 _filename_from_disposition(self.headers.get("Content-Disposition"))
                 or "upload.xml"
             )
-            known_shas = {e.sha256 for e in store.list_entries()}
-            entry = store.store(
+            known_shas = {e.sha256 for e in active_store.list_entries()}
+            entry = active_store.store(
                 body, res, business=biz, filename=xml_filename,
                 render_view=renderer is not None, engine=renderer,
                 pdf_bytes=pdf_bytes, pdf_filename=pdf_filename,
@@ -507,7 +622,7 @@ def build_server(
             from .webhooks import dispatch as dispatch_webhooks
 
             wh_results = (
-                dispatch_webhooks(root, entry, base_url=f"http://{host}:{port}")
+                dispatch_webhooks(str(active_store.root), entry, base_url=f"http://{host}:{port}{post_prefix}")
                 if entry.sha256 not in known_shas else []
             )
             for wh in wh_results:
@@ -522,7 +637,7 @@ def build_server(
                         "scenario": entry.scenario,
                         "findings": len(res.findings),
                         "business": entry.business,
-                        "view_url": f"/doc/{entry.doc_id}" if (entry.business or {}).get("view") else None,
+                        "view_url": f"{post_prefix}/doc/{entry.doc_id}" if (entry.business or {}).get("view") else None,
                         "webhooks": wh_results or None,
                     },
                     ensure_ascii=False, indent=2,
@@ -545,6 +660,7 @@ def run_server(
     token: str | None = None,
     access_log: bool = False,
     max_body_bytes: int = MAX_BODY_BYTES,
+    multi_tenant: bool = False,
 ):
     """Startet die Web-UI (blockierend).
 
@@ -565,7 +681,7 @@ def run_server(
     server = build_server(
         root, host, port,
         token=token, access_log=access_log, max_body_bytes=max_body_bytes,
-        license_info=license_,
+        license_info=license_, multi_tenant=multi_tenant,
     )
     auth_note = "mit Bearer-Auth" if token else "ohne Auth"
     print(f"einvoice-archive-hub Web-UI: http://{host}:{port}  (Archiv: {root}, {auth_note})")

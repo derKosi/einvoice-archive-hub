@@ -801,6 +801,12 @@ def main(argv=None) -> int:
         help="Zugriffsprotokoll access-log.jsonl im Archiv-Root schreiben "
              "(JSONL, append-only). Alternative: EAH_ACCESS_LOG=1.",
     )
+    web.add_argument(
+        "--multi-tenant", action="store_true",
+        help="Dynamisches Multi-Tenant-Routing unter /t/<mandant>/… auf "
+             "isolierte Archive unter <root>/tenants/<mandant>/ aktivieren. "
+             "Alternative: EAH_MULTI_TENANT=1.",
+    )
     web.set_defaults(func=_cmd_serve)
 
     lic = sub.add_parser("license", help="Lizenz installieren/anzeigen (On-Prem, docs/licensing.md)")
@@ -896,6 +902,12 @@ def _add_watch(p):
         help="Fortschritt über UIDVALIDITY/UIDNEXT in imap-state.json statt "
              "nur \\Seen-Flag (schützt vor Überspringen bei vorzeitig gelesenen Mails). "
              "Alternative: EAH_IMAP_UID_STATE=1.",
+    )
+    p.add_argument(
+        "--imap-idle", action="store_true",
+        help="IMAP IDLE (Push bei neuen Mails) statt blindem Polling-Sleep "
+             "(Fallback auf Polling falls der Server kein IDLE unterstützt). "
+             "Alternative: EAH_IMAP_IDLE=1.",
     )
     p.add_argument(
         "--once", action="store_true",
@@ -995,6 +1007,7 @@ def _cmd_watch(args) -> int:
         )
         return 2
     uid_state = bool(args.imap_uid_state or os.environ.get("EAH_IMAP_UID_STATE", "").strip() == "1")
+    use_idle = bool(args.imap_idle or os.environ.get("EAH_IMAP_IDLE", "").strip() == "1")
     cfg = MailConfig(
         host=host,
         user=user,
@@ -1006,6 +1019,7 @@ def _cmd_watch(args) -> int:
         socket_timeout=socket_timeout,
         max_attachment_mb=max_attachment_mb,
         use_uid_state=uid_state,
+        use_idle=use_idle,
     )
 
     root, rc = _resolve_root(args)
@@ -1207,11 +1221,15 @@ def _cmd_serve(args) -> int:
     # Server exakt wie bisher (keine Auth-Pflicht, kein Access-Log).
     token = args.token or os.environ.get("EAH_TOKEN") or None
     access_log = bool(args.access_log) or _env_flag("EAH_ACCESS_LOG")
+    multi_tenant = bool(args.multi_tenant) or _env_flag("EAH_MULTI_TENANT")
 
     root, rc = _resolve_root(args)
     if rc:
         return rc
-    run_server(str(root), args.host, args.port, token=token, access_log=access_log)
+    kwargs: dict[str, object] = {"token": token, "access_log": access_log}
+    if multi_tenant:
+        kwargs["multi_tenant"] = True
+    run_server(str(root), args.host, args.port, **kwargs)  # type: ignore[arg-type]
     return 0
 
 

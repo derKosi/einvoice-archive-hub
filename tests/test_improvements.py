@@ -323,3 +323,112 @@ def test_webui_metrics_endpoint_and_auth(tmp_path):
         srv.shutdown()
         srv.server_close()
 
+
+def test_webui_multi_tenant_routing_isolation_and_license_gate(tmp_path):
+    import urllib.error
+
+    root = tmp_path / "arch"
+    srv = build_server(str(root), "127.0.0.1", 0, multi_tenant=True)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    port = srv.server_address[1]
+    xml1 = (DATA / "01.01a-INVOICE_ubl.xml").read_bytes()
+    xml2 = (DATA / "01.15a-INVOICE_ubl.xml").read_bytes()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as resp:
+            hz = json.loads(resp.read().decode("utf-8"))
+        assert hz["multi_tenant"] is True
+
+        # Unbekannter Mandant beim Lesen → 404 (kein stilles Anlegen)
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/t/missing/api/entries", timeout=5)
+        assert exc.value.code == 404
+        assert not (root / "tenants" / "missing").exists()
+
+        # Pfad-Traversal → 400
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/t/..evil/api/entries", timeout=5)
+        assert exc.value.code == 400
+
+        # Mandant alpha anlegen via POST /t/alpha/api/ingest
+        req1 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/t/alpha/api/ingest",
+            data=xml1,
+            headers={"Content-Type": "application/xml"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req1, timeout=10) as resp:
+            res1 = json.loads(resp.read().decode("utf-8"))
+        assert res1["valid"] is True
+        assert res1["view_url"] == f"/t/alpha/doc/{res1['doc_id']}"
+        assert (root / "tenants" / "alpha" / "index.jsonl").exists()
+
+        # Mandant beta scheitert im Evaluationsmodus (1 Mandant) mit 403 + Rollback
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/t/beta/api/ingest",
+            data=xml2,
+            headers={"Content-Type": "application/xml"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req2, timeout=10)
+        assert exc.value.code == 403
+        assert not (root / "tenants" / "beta").exists()
+
+        # Bestandsmandant alpha bleibt weiter beschreibbar (nicht-brickend)
+        req3 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/t/alpha/api/ingest",
+            data=xml2,
+            headers={"Content-Type": "application/xml"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req3, timeout=10) as resp:
+            assert resp.status == 200
+
+        # /api/tenants und /t/alpha/api/entries prüfen
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tenants", timeout=5) as resp:
+            assert json.loads(resp.read().decode("utf-8")) == {"tenants": ["alpha"]}
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/t/alpha/api/entries", timeout=5) as resp:
+            assert len(json.loads(resp.read().decode("utf-8"))) == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_imap_idle_support_and_wait(monkeypatch):
+    class _FakeImap:
+        capabilities = (b"IMAP4rev1", b"IDLE")
+
+        def __init__(self):
+            self.sent: list[bytes] = []
+            self._lines = [b"+ idling\r\n", b"* 2 EXISTS\r\n", b"A001 OK IDLE terminated\r\n"]
+
+        def _new_tag(self):
+            return b"A001"
+
+        def send(self, data: bytes):
+            self.sent.append(data)
+
+        def readline(self) -> bytes:
+            return self._lines.pop(0) if self._lines else b""
+
+        def socket(self):
+            return object()
+
+    mc = imapwatch.MailClient(imapwatch.MailConfig(host="h", user="u", password="p", use_idle=True))
+    fake = _FakeImap()
+    mc._c = fake  # type: ignore[assignment]
+    assert mc.supports_idle() is True
+
+    # Push-Fall: select meldet lesbares Socket
+    monkeypatch.setattr(imapwatch.select, "select", lambda r, w, x, t: (r, [], []))
+    assert mc.idle_wait(timeout=30.0) is True
+    assert fake.sent == [b"A001 IDLE\r\n", b"DONE\r\n"]
+
+    # Timeout-Fall: select meldet leere Liste
+    fake._lines = [b"+ idling\r\n", b"A001 OK IDLE terminated\r\n"]
+    fake.sent.clear()
+    monkeypatch.setattr(imapwatch.select, "select", lambda r, w, x, t: ([], [], []))
+    assert mc.idle_wait(timeout=30.0) is False
+    assert fake.sent == [b"A001 IDLE\r\n", b"DONE\r\n"]
+
