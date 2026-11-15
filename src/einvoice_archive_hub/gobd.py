@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import time
 from contextlib import contextmanager
@@ -52,6 +53,8 @@ DEFAULT_TSA_URL_FALLBACK = "https://freetsa.org/tsr"
 SCHEMA_VERSION = "1"
 LOCK_NAME = "index.lock"
 QUARANTINE_NAME = "index.quarantine.jsonl"
+CACHE_NAME = "index.cache.sqlite"
+CACHE_VERSION = "1"
 # 30 s statt 10 s: store() hält die Sperre über den optionalen
 # RFC-3161-TSA-Netzwerkaufruf (timeout ≈ 20 s, siehe timestamping.py);
 # Begründung siehe _archive_lock-Docstring.
@@ -185,6 +188,7 @@ class ArchiveStore:
         self.views = self.root / "views"
         self.lock_path = self.root / LOCK_NAME
         self.quarantine_path = self.root / QUARANTINE_NAME
+        self.cache_path = self.root / CACHE_NAME
         for d in (self.blobs, self.views):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -591,9 +595,106 @@ class ArchiveStore:
             self._append_entry(entry)
             return entry
 
-    # ---------- Abfragen ----------
+    # ---------- Abfragen & Abgeleiteter SQLite-Suchindex ----------
+
+    @staticmethod
+    def _escape_like(val: str) -> str:
+        return val.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def _ensure_cache(self) -> sqlite3.Connection | None:
+        """Hält index.cache.sqlite synchron zu index.jsonl (reiner Lese-Cache).
+
+        Source of Truth bleibt strikt index.jsonl; bei Fehlern (z. B. Read-Only-FS)
+        gibt diese Methode None zurück, und Abfragen fallen auf _load_entries() zurück.
+        """
+        if not self.index_path.exists():
+            return None
+        try:
+            st = self.index_path.stat()
+            mtime_ns = str(st.st_mtime_ns)
+            size_s = str(st.st_size)
+            conn = sqlite3.connect(str(self.cache_path), timeout=5.0)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS entries (
+                    seq INTEGER PRIMARY KEY,
+                    doc_id TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    valid INTEGER NOT NULL,
+                    buyer_name TEXT NOT NULL,
+                    supplier_name TEXT NOT NULL,
+                    currency TEXT NOT NULL,
+                    total_amount REAL,
+                    issue_date TEXT NOT NULL,
+                    entry_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_entries_sha ON entries(sha256)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_entries_valid ON entries(valid)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_entries_date ON entries(issue_date)")
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+            if (
+                meta.get("cache_version") == CACHE_VERSION
+                and meta.get("index_mtime_ns") == mtime_ns
+                and meta.get("index_size") == size_s
+            ):
+                return conn
+
+            # Cache neu aus index.jsonl (Source of Truth) aufbauen
+            entries = self._load_entries()
+            rows = []
+            for seq, e in enumerate(entries):
+                b = e.business or {}
+                total_raw = b.get("total_amount")
+                try:
+                    total_val: float | None = float(total_raw) if total_raw is not None else None
+                except (TypeError, ValueError):
+                    total_val = None
+                rows.append((
+                    seq,
+                    e.doc_id,
+                    e.sha256,
+                    1 if e.valid else 0,
+                    str(b.get("buyer_name") or ""),
+                    str(b.get("supplier_name") or ""),
+                    str(b.get("currency") or ""),
+                    total_val,
+                    str(b.get("issue_date") or ""),
+                    json.dumps(asdict(e), ensure_ascii=False),
+                ))
+            with conn:
+                conn.execute("DELETE FROM entries")
+                conn.executemany(
+                    "INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                conn.execute("DELETE FROM meta")
+                conn.executemany(
+                    "INSERT INTO meta (key, value) VALUES (?, ?)",
+                    [
+                        ("cache_version", CACHE_VERSION),
+                        ("index_mtime_ns", mtime_ns),
+                        ("index_size", size_s),
+                    ],
+                )
+            return conn
+        except (OSError, sqlite3.Error):
+            return None
 
     def list_entries(self) -> list[ArchiveEntry]:
+        conn = self._ensure_cache()
+        if conn is not None:
+            try:
+                rows = conn.execute("SELECT entry_json FROM entries ORDER BY seq ASC").fetchall()
+                return [ArchiveEntry(**json.loads(r[0])) for r in rows]
+            except (sqlite3.Error, json.JSONDecodeError, TypeError):
+                pass
+            finally:
+                conn.close()
         return self._load_entries()
 
     def get_blob(self, sha256: str) -> bytes | None:
@@ -610,6 +711,43 @@ class ArchiveStore:
         min_total: float | None = None,
         currency: str | None = None,
     ) -> list[ArchiveEntry]:
+        conn = self._ensure_cache()
+        if conn is not None:
+            try:
+                clauses: list[str] = []
+                params: list[object] = []
+                if buyer:
+                    clauses.append("LOWER(buyer_name) LIKE ? ESCAPE '\\'")
+                    params.append(f"%{self._escape_like(buyer)}%")
+                if supplier:
+                    clauses.append("LOWER(supplier_name) LIKE ? ESCAPE '\\'")
+                    params.append(f"%{self._escape_like(supplier)}%")
+                if valid is not None:
+                    clauses.append("valid = ?")
+                    params.append(1 if valid else 0)
+                if currency:
+                    clauses.append("UPPER(currency) = ?")
+                    params.append(currency.upper())
+                if min_total is not None:
+                    clauses.append("total_amount IS NOT NULL AND total_amount >= ?")
+                    params.append(float(min_total))
+                if date_from:
+                    clauses.append("issue_date >= ?")
+                    params.append(date_from)
+                if date_to:
+                    clauses.append("issue_date <= ?")
+                    params.append(date_to)
+                where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+                rows = conn.execute(
+                    f"SELECT entry_json FROM entries{where} ORDER BY seq ASC",
+                    params,
+                ).fetchall()
+                return [ArchiveEntry(**json.loads(r[0])) for r in rows]
+            except (sqlite3.Error, json.JSONDecodeError, TypeError):
+                pass
+            finally:
+                conn.close()
+
         def _m(e: ArchiveEntry) -> bool:
             b = e.business or {}
             if buyer and buyer.lower() not in (b.get("buyer_name") or "").lower():

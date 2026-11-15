@@ -175,3 +175,70 @@ def test_mail_client_uids_since_filters_rfc3501_last_uid_quirk():
     mc._c = _StubImap()  # type: ignore[assignment]
     assert mc.uids_since(12) == []
     assert mc.uids_since(10) == [b"12"]
+
+
+class _DummyVal:
+    def __init__(self, valid: bool = True):
+        self.scenario = "Test-Szenario"
+        self.spec_id = None
+        self.valid = valid
+        self.findings: list = []
+
+
+def test_sqlite_cache_populates_queries_and_refreshes_on_append(tmp_path):
+    store = gobd.ArchiveStore(tmp_path / "arch")
+    xml1 = (DATA / "01.01a-INVOICE_ubl.xml").read_bytes()
+    xml2 = (DATA / "01.15a-INVOICE_ubl.xml").read_bytes()
+    xml3 = (DATA / "01.03_comprehensive_test_ubl.xml").read_bytes()
+
+    store.store(
+        xml1, _DummyVal(True),
+        business={"buyer_name": "Muster_GmbH 100%", "supplier_name": "Alpha AG",
+                  "issue_date": "2025-02-01", "total_amount": 100.0, "currency": "EUR"},
+        filename="a.xml", render_view=False,
+    )
+    store.store(
+        xml2, _DummyVal(False),
+        business={"buyer_name": "Beta KG", "supplier_name": "Gamma GmbH",
+                  "issue_date": "2025-05-15", "total_amount": 250.5, "currency": "USD"},
+        filename="b.xml", render_view=False,
+    )
+
+    entries = store.list_entries()
+    assert len(entries) == 2
+    assert store.cache_path.exists()
+
+    # LIKE-Sonderzeichen (_ und %) werden exakt als Literale gematcht
+    assert len(store.query(buyer="_GmbH 100%")) == 1
+    assert len(store.query(buyer="MusterXGmbH")) == 0
+    assert len(store.query(valid=True, currency="eur", min_total=100.0)) == 1
+    assert len(store.query(date_from="2025-03-01", date_to="2025-06-01")) == 1
+
+    # Neuer Append invalidiert den Cache automatisch
+    store.store(
+        xml3, _DummyVal(True),
+        business={"buyer_name": "Delta AG", "supplier_name": "Alpha AG",
+                  "issue_date": "2025-07-01", "total_amount": 500.0, "currency": "EUR"},
+        filename="c.xml", render_view=False,
+    )
+    assert len(store.list_entries()) == 3
+    assert len(store.query(supplier="Alpha")) == 2
+
+    # Korrupter Cache fällt transparent auf index.jsonl zurück
+    store.cache_path.write_bytes(b"not a sqlite db")
+    assert len(store.list_entries()) == 3
+    assert len(store.query(valid=False)) == 1
+
+
+def test_cli_lazy_imports_avoid_saxonche_on_import():
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys; import einvoice_archive_hub.cli; assert 'saxonche' not in sys.modules"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+

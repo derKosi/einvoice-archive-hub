@@ -9,10 +9,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .engine import ValidationEngine
 from .gobd import ArchiveStore
-from .indexer import extract_business
-from .viewer import HtmlRenderer
 
 
 def _add_validate(p):
@@ -21,6 +18,8 @@ def _add_validate(p):
 
 
 def _cmd_validate(args) -> int:
+    from .engine import ValidationEngine
+
     engine = ValidationEngine()
     rc = 0
     reports = []
@@ -523,10 +522,14 @@ def _cmd_archive(args) -> int:
     if gate_rc:
         return gate_rc
     store = ArchiveStore(root)
-    engine = ValidationEngine()
     renderer = None
 
     if args.op == "put":
+        from .engine import ValidationEngine
+        from .indexer import extract_business
+        from .viewer import HtmlRenderer
+
+        engine = ValidationEngine()
         count = 0
         invalid = 0
         # Bereits archivierte SHA-256 merken: Idempotente Re-Uploads (Store
@@ -664,8 +667,11 @@ def _cmd_archive(args) -> int:
         return 0
 
     if args.op == "vdoku":
+        from .engine import ValidationEngine
         from .verfahrensdoku import generate_verfahrensdoku
+        from .viewer import HtmlRenderer
 
+        engine = ValidationEngine()
         out_path = args.out or (Path(root) / "verfahrensdokumentation.md")
         try:
             renderer = HtmlRenderer()
