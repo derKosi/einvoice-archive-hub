@@ -28,6 +28,7 @@ import os
 import re
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -86,6 +87,7 @@ def build_server(
     max_body_bytes: int = MAX_BODY_BYTES,
     license_info: License | None = None,
     multi_tenant: bool = False,
+    async_webhooks: bool = False,
 ) -> ThreadingHTTPServer:
     """Baut den ThreadingHTTPServer (bind inklusive), startet aber noch nichts.
 
@@ -164,6 +166,10 @@ def build_server(
     log_lock = threading.Lock()
     metrics_lock = threading.Lock()
     http_requests: dict[tuple[str, int], int] = {}
+    webhook_pool: ThreadPoolExecutor | None = (
+        ThreadPoolExecutor(max_workers=4, thread_name_prefix="eah-wh")
+        if async_webhooks else None
+    )
 
     def _write_access_log(method: str, path: str, status: int,
                           bytes_out: int, remote: str, authed: bool) -> None:
@@ -621,27 +627,41 @@ def build_server(
             # Re-Uploads lösen kein "invoice.archived" aus (wie CLI put).
             from .webhooks import dispatch as dispatch_webhooks
 
-            wh_results = (
-                dispatch_webhooks(str(active_store.root), entry, base_url=f"http://{host}:{port}{post_prefix}")
-                if entry.sha256 not in known_shas else []
-            )
-            for wh in wh_results:
-                if wh["status"] != "ok":
-                    print(f"webhook FEHLER {wh['url']}: {wh['detail']}", file=sys.stderr)
+            wh_results: list[dict] = []
+            webhooks_queued = False
+            if entry.sha256 not in known_shas:
+                wh_root = str(active_store.root)
+                wh_base = f"http://{host}:{port}{post_prefix}"
+                if webhook_pool is not None:
+                    def _bg_dispatch(r: str = wh_root, e=entry, b: str = wh_base) -> None:
+                        try:
+                            for wh in dispatch_webhooks(r, e, base_url=b):
+                                if wh["status"] != "ok":
+                                    print(f"webhook FEHLER {wh['url']}: {wh['detail']}", file=sys.stderr)
+                        except Exception as exc:  # noqa: BLE001 — fail-open
+                            print(f"webhook FEHLER (async): {exc}", file=sys.stderr)
+
+                    webhook_pool.submit(_bg_dispatch)
+                    webhooks_queued = True
+                else:
+                    wh_results = dispatch_webhooks(wh_root, entry, base_url=wh_base)
+                    for wh in wh_results:
+                        if wh["status"] != "ok":
+                            print(f"webhook FEHLER {wh['url']}: {wh['detail']}", file=sys.stderr)
+            resp_payload: dict[str, object] = {
+                "doc_id": entry.doc_id,
+                "valid": entry.valid,
+                "scenario": entry.scenario,
+                "findings": len(res.findings),
+                "business": entry.business,
+                "view_url": f"{post_prefix}/doc/{entry.doc_id}" if (entry.business or {}).get("view") else None,
+                "webhooks": wh_results or None,
+            }
+            if webhooks_queued:
+                resp_payload["webhooks_queued"] = True
             self._send(
                 200,
-                json.dumps(
-                    {
-                        "doc_id": entry.doc_id,
-                        "valid": entry.valid,
-                        "scenario": entry.scenario,
-                        "findings": len(res.findings),
-                        "business": entry.business,
-                        "view_url": f"{post_prefix}/doc/{entry.doc_id}" if (entry.business or {}).get("view") else None,
-                        "webhooks": wh_results or None,
-                    },
-                    ensure_ascii=False, indent=2,
-                ).encode("utf-8"),
+                json.dumps(resp_payload, ensure_ascii=False, indent=2).encode("utf-8"),
                 "application/json",
             )
 
@@ -661,6 +681,7 @@ def run_server(
     access_log: bool = False,
     max_body_bytes: int = MAX_BODY_BYTES,
     multi_tenant: bool = False,
+    async_webhooks: bool = False,
 ):
     """Startet die Web-UI (blockierend).
 
@@ -682,6 +703,7 @@ def run_server(
         root, host, port,
         token=token, access_log=access_log, max_body_bytes=max_body_bytes,
         license_info=license_, multi_tenant=multi_tenant,
+        async_webhooks=async_webhooks,
     )
     auth_note = "mit Bearer-Auth" if token else "ohne Auth"
     print(f"einvoice-archive-hub Web-UI: http://{host}:{port}  (Archiv: {root}, {auth_note})")

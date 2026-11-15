@@ -58,6 +58,8 @@ import hashlib
 import json
 import os
 import tempfile
+import urllib.error
+import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -648,3 +650,79 @@ def verify_evidence_records(
             report.unreadable_gaps += 1
 
     return report
+
+
+def anchor_ers_head(
+    head: str,
+    *,
+    anchor_file: str | Path | None = None,
+    anchor_webhook: str | None = None,
+    timeout: float = 10.0,
+    extra: dict | None = None,
+) -> dict:
+    """Sichert einen ERS-Head extern (append-only JSONL-Datei und/oder HTTP-Webhook).
+
+    Rückgabe: Dict mit ``file``/``webhook`` Status-Einträgen (``ok`` | ``error``);
+    fail-open, Fehler werden sichtbar zurückgegeben, niemals still geschluckt.
+    """
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    payload: dict = {"ts": ts, "ers_head": head}
+    if extra:
+        payload.update(extra)
+    out: dict = {"ers_head": head}
+
+    if anchor_file is not None:
+        p = Path(anchor_file)
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            out["file"] = {"status": "ok", "path": str(p)}
+        except OSError as exc:
+            out["file"] = {"status": "error", "path": str(p), "detail": str(exc)}
+
+    if anchor_webhook is not None:
+        if not anchor_webhook.startswith(("http://", "https://")):
+            out["webhook"] = {
+                "status": "error",
+                "url": anchor_webhook,
+                "detail": "nur http:// oder https:// erlaubt",
+            }
+        else:
+            req = urllib.request.Request(
+                anchor_webhook,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    out["webhook"] = {"status": "ok", "url": anchor_webhook, "http_status": resp.status}
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                out["webhook"] = {"status": "error", "url": anchor_webhook, "detail": str(exc)}
+
+    return out
+
+
+def read_latest_anchor_head(anchor_file: str | Path) -> str | None:
+    """Liest den jüngsten gültigen ``ers_head`` aus einer externen Anker-JSONL."""
+    p = Path(anchor_file)
+    if not p.is_file():
+        return None
+    latest: str | None = None
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                head = (rec or {}).get("ers_head")
+                if isinstance(head, str) and len(head) == 64 and all(c in "0123456789abcdef" for c in head.lower()):
+                    latest = head.lower()
+    except OSError:
+        return None
+    return latest

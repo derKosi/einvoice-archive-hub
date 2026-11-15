@@ -121,6 +121,11 @@ def _add_archive(p):
              "kann das Löschen des jüngsten Records nicht sehen). Der Leer-Head "
              "(keine Records) ist 64×'0'. Ungültiges Format → Exit 2.",
     )
+    verify.add_argument(
+        "--anchor-file", default=None, metavar="PFAD",
+        help="Extern abgelegte ERS-Anker-JSONL (aus `ers --anchor-file`): "
+             "liest automatisch den jüngsten ers_head als --expect-head.",
+    )
 
     ers = sub.add_parser(
         "ers", help="Evidence Record erzeugen (TR-ESOR-Anlehnung): Merkle-Root "
@@ -134,6 +139,14 @@ def _add_archive(p):
     ers.add_argument(
         "--tsa-url", default=None, metavar="URL",
         help="TSA-Endpunkt (Default: freetsa.org via HTTPS, wie --timestamp beim put)",
+    )
+    ers.add_argument(
+        "--anchor-file", default=None, metavar="PFAD",
+        help="ERS-Head automatisch append-only in externe JSONL-Datei ankernd ablegen.",
+    )
+    ers.add_argument(
+        "--anchor-webhook", default=None, metavar="URL",
+        help="ERS-Head automatisch per HTTP(S)-POST an externen Anker-Endpunkt senden.",
     )
     sub.add_parser("audit", help="Prüfungs-Bundle exportieren (chain-report + blobs)")
 
@@ -422,10 +435,15 @@ def _verify_ers_cmd(store, args) -> int:
     vergleicht den externen Wert: Abweichung → Exit 1, unlesbares Format
     → Exit 2.
     """
-    from .evidencerecords import EMPTY_ERS_HEAD, verify_evidence_records
+    from .evidencerecords import EMPTY_ERS_HEAD, read_latest_anchor_head, verify_evidence_records
 
     expect: str | None = None
     raw = getattr(args, "expect_head", None)
+    if raw is None and getattr(args, "anchor_file", None):
+        raw = read_latest_anchor_head(args.anchor_file)
+        if raw is None:
+            print(f"FEHLER: Kein gültiger ers_head in --anchor-file {args.anchor_file!r} gefunden.")
+            return 2
     if raw is not None:
         candidate = raw.strip().lower()
         if len(candidate) != 64 or any(c not in "0123456789abcdef" for c in candidate):
@@ -659,6 +677,21 @@ def _cmd_archive(args) -> int:
                 f"ERS-Head: {head} — extern ablegen (Tresor/Druck/Anlage zur VDoku); "
                 "Prüfung gegen Löschen: eah archive verify --ers --expect-head <ERS-Head>"
             )
+            if args.anchor_file or args.anchor_webhook:
+                from .evidencerecords import anchor_ers_head
+
+                anch = anchor_ers_head(
+                    head,
+                    anchor_file=args.anchor_file,
+                    anchor_webhook=args.anchor_webhook,
+                )
+                for kind in ("file", "webhook"):
+                    if kind in anch:
+                        st = anch[kind]
+                        if st["status"] == "ok":
+                            print(f"ERS-Anker ({kind}): OK ({st.get('path') or st.get('url')})")
+                        else:
+                            print(f"ERS-Anker ({kind}) FEHLER: {st.get('detail')}")
         return 0
 
     if args.op == "audit":
@@ -806,6 +839,11 @@ def main(argv=None) -> int:
         help="Dynamisches Multi-Tenant-Routing unter /t/<mandant>/… auf "
              "isolierte Archive unter <root>/tenants/<mandant>/ aktivieren. "
              "Alternative: EAH_MULTI_TENANT=1.",
+    )
+    web.add_argument(
+        "--async-webhooks", action="store_true",
+        help="Webhooks beim Ingest asynchron im Hintergrund versenden "
+             "(HTTP-Response wartet nicht auf Zielsysteme). Alternative: EAH_ASYNC_WEBHOOKS=1.",
     )
     web.set_defaults(func=_cmd_serve)
 
@@ -1222,6 +1260,7 @@ def _cmd_serve(args) -> int:
     token = args.token or os.environ.get("EAH_TOKEN") or None
     access_log = bool(args.access_log) or _env_flag("EAH_ACCESS_LOG")
     multi_tenant = bool(args.multi_tenant) or _env_flag("EAH_MULTI_TENANT")
+    async_webhooks = bool(args.async_webhooks) or _env_flag("EAH_ASYNC_WEBHOOKS")
 
     root, rc = _resolve_root(args)
     if rc:
@@ -1229,6 +1268,8 @@ def _cmd_serve(args) -> int:
     kwargs: dict[str, object] = {"token": token, "access_log": access_log}
     if multi_tenant:
         kwargs["multi_tenant"] = True
+    if async_webhooks:
+        kwargs["async_webhooks"] = True
     run_server(str(root), args.host, args.port, **kwargs)  # type: ignore[arg-type]
     return 0
 

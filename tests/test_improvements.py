@@ -432,3 +432,100 @@ def test_imap_idle_support_and_wait(monkeypatch):
     assert mc.idle_wait(timeout=30.0) is False
     assert fake.sent == [b"A001 IDLE\r\n", b"DONE\r\n"]
 
+
+def test_ers_head_external_anchor_file_and_webhook(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from einvoice_archive_hub.evidencerecords import anchor_ers_head, read_latest_anchor_head
+
+    received: list[dict] = []
+
+    class _HookHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            n = int(self.headers.get("Content-Length") or 0)
+            received.append(json.loads(self.rfile.read(n).decode("utf-8")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, fmt, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _HookHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    anchor_file = tmp_path / "ers-anchors.jsonl"
+    head1 = "a" * 64
+    head2 = "b" * 64
+    try:
+        r1 = anchor_ers_head(head1, anchor_file=anchor_file, anchor_webhook=f"http://127.0.0.1:{srv.server_address[1]}/anchor")
+        assert r1["file"]["status"] == "ok"
+        assert r1["webhook"]["status"] == "ok"
+        assert len(received) == 1 and received[0]["ers_head"] == head1
+
+        # Korrupte Zeile + zweiter Anker
+        with anchor_file.open("a", encoding="utf-8") as fh:
+            fh.write("{broken json\n")
+        anchor_ers_head(head2, anchor_file=anchor_file)
+        assert read_latest_anchor_head(anchor_file) == head2
+
+        # Ungültiges Schema fail-open
+        r_bad = anchor_ers_head(head2, anchor_webhook="ftp://invalid.local/hook")
+        assert r_bad["webhook"]["status"] == "error"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_webui_async_webhooks_returns_before_target_finishes(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    gate = threading.Event()
+    delivered = threading.Event()
+
+    class _SlowHook(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            n = int(self.headers.get("Content-Length") or 0)
+            _ = self.rfile.read(n)
+            gate.wait(timeout=5.0)
+            self.send_response(200)
+            self.end_headers()
+            delivered.set()
+
+        def log_message(self, fmt, *a):
+            pass
+
+    hook_srv = HTTPServer(("127.0.0.1", 0), _SlowHook)
+    threading.Thread(target=hook_srv.serve_forever, daemon=True).start()
+
+    root = tmp_path / "arch"
+    root.mkdir(parents=True)
+    (root / "webhooks.json").write_text(
+        json.dumps({"targets": [{"url": f"http://127.0.0.1:{hook_srv.server_address[1]}/hook", "timeout": 5}]}),
+        encoding="utf-8",
+    )
+
+    srv = build_server(str(root), "127.0.0.1", 0, async_webhooks=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    xml1 = (DATA / "01.01a-INVOICE_ubl.xml").read_bytes()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.server_address[1]}/api/ingest",
+            data=xml1,
+            headers={"Content-Type": "application/xml"},
+            method="POST",
+        )
+        # Muss sofort zurückkehren, obwohl gate noch nicht gesetzt ist
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        assert res["webhooks_queued"] is True
+        assert not delivered.is_set()
+
+        gate.set()
+        assert delivered.wait(timeout=5.0)
+    finally:
+        gate.set()
+        srv.shutdown()
+        srv.server_close()
+        hook_srv.shutdown()
+        hook_srv.server_close()
+
