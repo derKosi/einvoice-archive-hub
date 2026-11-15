@@ -390,8 +390,9 @@ def build_server(
 
             if req_path in ("", "/"):
                 f = self._filters(qs)
-                entries = self._apply_filters(active_store.list_entries(), f)
-                total = len(active_store.list_entries())
+                all_entries = active_store.list_entries()
+                entries = self._apply_filters(all_entries, f)
+                total = len(all_entries)
 
                 if not total:
                     body_rows = (
@@ -634,20 +635,36 @@ def build_server(
                 wh_base = f"http://{host}:{port}{post_prefix}"
                 if webhook_pool is not None:
                     def _bg_dispatch(r: str = wh_root, e=entry, b: str = wh_base) -> None:
+                        from .logutil import emit_log
+
                         try:
                             for wh in dispatch_webhooks(r, e, base_url=b):
                                 if wh["status"] != "ok":
-                                    print(f"webhook FEHLER {wh['url']}: {wh['detail']}", file=sys.stderr)
+                                    emit_log(
+                                        "webhook",
+                                        f"FEHLER {wh['url']}: {wh['detail']}",
+                                        level="error",
+                                        stream=sys.stderr,
+                                        url=wh["url"],
+                                    )
                         except Exception as exc:  # noqa: BLE001 — fail-open
-                            print(f"webhook FEHLER (async): {exc}", file=sys.stderr)
+                            emit_log("webhook", f"FEHLER (async): {exc}", level="error", stream=sys.stderr)
 
                     webhook_pool.submit(_bg_dispatch)
                     webhooks_queued = True
                 else:
+                    from .logutil import emit_log
+
                     wh_results = dispatch_webhooks(wh_root, entry, base_url=wh_base)
                     for wh in wh_results:
                         if wh["status"] != "ok":
-                            print(f"webhook FEHLER {wh['url']}: {wh['detail']}", file=sys.stderr)
+                            emit_log(
+                                "webhook",
+                                f"FEHLER {wh['url']}: {wh['detail']}",
+                                level="error",
+                                stream=sys.stderr,
+                                url=wh["url"],
+                            )
             resp_payload: dict[str, object] = {
                 "doc_id": entry.doc_id,
                 "valid": entry.valid,

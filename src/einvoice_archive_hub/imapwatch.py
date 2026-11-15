@@ -551,5 +551,7 @@ def watch(cfg: MailConfig, root: str | Path, once: bool = False) -> int:
         time.sleep(max(MIN_POLL_INTERVAL_S, cfg.interval))
 
 
-def _log(line: str) -> None:
-    print(f"[watch] {line}", flush=True)
+def _log(line: str, *, level: str = "info", **fields) -> None:
+    from .logutil import emit_log
+
+    emit_log("watch", line, level=level, **fields)

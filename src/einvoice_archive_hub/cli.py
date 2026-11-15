@@ -845,6 +845,10 @@ def main(argv=None) -> int:
         help="Webhooks beim Ingest asynchron im Hintergrund versenden "
              "(HTTP-Response wartet nicht auf Zielsysteme). Alternative: EAH_ASYNC_WEBHOOKS=1.",
     )
+    web.add_argument(
+        "--log-format", choices=["text", "json"], default=None,
+        help="Log-Ausgabeformat (text oder json). Alternative: EAH_LOG_FORMAT.",
+    )
     web.set_defaults(func=_cmd_serve)
 
     lic = sub.add_parser("license", help="Lizenz installieren/anzeigen (On-Prem, docs/licensing.md)")
@@ -952,6 +956,10 @@ def _add_watch(p):
         help="Genau ein Durchlauf, dann Ende (cron-/systemd-tauglich); "
              "Exit 1 wenn während des Laufs Fehler auftraten (Alert-Signal).",
     )
+    p.add_argument(
+        "--log-format", choices=["text", "json"], default=None,
+        help="Log-Ausgabeformat (text oder json). Alternative: EAH_LOG_FORMAT.",
+    )
 
 
 def _env_int(name: str) -> int | None:
@@ -1018,6 +1026,9 @@ def _cmd_watch(args) -> int:
         ]
         print("FEHLER: IMAP-Zugang unvollständig — fehlt: " + "; ".join(missing))
         return 2
+
+    if getattr(args, "log_format", None):
+        os.environ["EAH_LOG_FORMAT"] = args.log_format
 
     no_tls = args.imap_no_tls or _env_flag("EAH_IMAP_NO_TLS")
     socket_timeout = (
@@ -1254,6 +1265,9 @@ def _cmd_license(args) -> int:
 
 def _cmd_serve(args) -> int:
     from .webui import run_server
+
+    if getattr(args, "log_format", None):
+        os.environ["EAH_LOG_FORMAT"] = args.log_format
 
     # Flag hat Vorrang vor Umgebungsvariable; ohne beide verhält sich der
     # Server exakt wie bisher (keine Auth-Pflicht, kein Access-Log).

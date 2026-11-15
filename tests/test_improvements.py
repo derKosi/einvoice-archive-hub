@@ -529,3 +529,22 @@ def test_webui_async_webhooks_returns_before_target_finishes(tmp_path):
         hook_srv.shutdown()
         hook_srv.server_close()
 
+
+def test_structured_json_logging_and_text_fallback(monkeypatch, capsys):
+    from einvoice_archive_hub.logutil import emit_log, is_json_logging
+
+    monkeypatch.delenv("EAH_LOG_FORMAT", raising=False)
+    assert is_json_logging() is False
+    emit_log("watch", "hallo welt")
+    assert capsys.readouterr().out.strip() == "[watch] hallo welt"
+
+    monkeypatch.setenv("EAH_LOG_FORMAT", "json")
+    assert is_json_logging() is True
+    imapwatch._log("poll fertig", level="info", mails=3)
+    rec = json.loads(capsys.readouterr().out.strip())
+    assert rec["component"] == "watch"
+    assert rec["level"] == "info"
+    assert rec["msg"] == "poll fertig"
+    assert rec["mails"] == 3
+    assert rec["ts"].endswith("Z")
+
