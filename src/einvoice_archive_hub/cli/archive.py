@@ -212,6 +212,14 @@ def _add_archive(p):
     q.add_argument("--to", dest="date_to")
     q.add_argument("--currency")
 
+    ex = sub.add_parser(
+        "explain",
+        help="Fehler-Erklärungen, Praxis-Hinweise (Skonto/Textpositionen) & "
+             "Rückmelde-Vorlage für einen archivierten Beleg ausgeben",
+    )
+    ex.add_argument("doc_id", help="doc_id (oder eindeutiges Präfix) des archivierten Belegs")
+    ex.add_argument("--json", action="store_true", help="Ausgabe als JSON")
+
 
 
 
@@ -641,6 +649,43 @@ def _cmd_archive(args) -> int:
                 counts[key] = counts.get(key, 0) + 1
         for key in sorted(groups, key=lambda k: -groups[k]):
             print(f"{key[:40]:40} n={counts[key]:<4} {args.field}={groups[key]:.2f}")
+        return 0
+
+    if args.op == "explain":
+        from ..advisor import analyze_invoice
+        from ..engine import ValidationEngine
+
+        matches = [e for e in store.list_entries() if e.doc_id == args.doc_id or e.doc_id.startswith(args.doc_id)]
+        if not matches:
+            print(f"FEHLER: Kein Eintrag mit doc_id {args.doc_id!r} gefunden.")
+            return 1
+        if len(matches) > 1:
+            print(f"FEHLER: Präfix {args.doc_id!r} ist mehrdeutig ({len(matches)} Treffer).")
+            return 2
+        entry = matches[0]
+        blob = store.get_blob(entry.sha256)
+        if blob is None:
+            print(f"FEHLER: XML-Blob für {entry.doc_id} fehlt.")
+            return 1
+        res = ValidationEngine().validate_bytes(blob, source=entry.doc_id)
+        adv = analyze_invoice(blob, findings=res.findings, business=entry.business)
+        if args.json:
+            print(json.dumps({"doc_id": entry.doc_id, "valid": res.valid, **adv.to_dict()}, ensure_ascii=False, indent=2))
+            return 0
+        print(f"Beleg {entry.doc_id}  KoSIT-Status={'OK' if res.valid else 'FEHLER'}")
+        if adv.explained_findings:
+            print("\nFehler-Erklärungen:")
+            for ef in adv.explained_findings:
+                rule = f"[{ef.rule_id}] " if ef.rule_id else ""
+                print(f"  - {rule}{ef.summary}")
+                print(f"    -> {ef.issuer_action}")
+        if adv.hints:
+            print("\nPraxis-Hinweise (ohne Einfluss auf KoSIT-Status):")
+            for h in adv.hints:
+                print(f"  - {h.title} ({h.location or h.code}): {h.detail}")
+                print(f"    -> {h.issuer_action}")
+        print("\n--- Rückmelde-Vorlage für Rechnungssteller ---")
+        print(adv.issuer_feedback)
         return 0
 
     return 2

@@ -453,8 +453,43 @@ def build_server(
                     f"<tr><th>aufgenommen</th><td>{_esc(entry.received_at)}</td></tr>"
                     f"<tr><th>validierung</th><td>{'<span class=ok>OK</span>' if entry.valid else '<span class=bad>FEHLER</span>'} ({entry.finding_count} Findings)</td></tr>"
                 )
-                blob_link = f"<p><a href=\"{_esc(prefix)}/blob/{entry.sha256}.xml\">Original-XML herunterladen</a></p>" if active_store.get_blob(entry.sha256) else ""
-                page = _ENTRY_PAGE.replace("{{rows}}", meta + biz_rows).replace("{{doc_id}}", _esc(entry.doc_id)).replace("{{blob_link}}", blob_link)
+                blob = active_store.get_blob(entry.sha256)
+                blob_link = f"<p><a href=\"{_esc(prefix)}/blob/{entry.sha256}.xml\">Original-XML herunterladen</a></p>" if blob else ""
+                advisor_block = ""
+                if blob is not None:
+                    from .advisor import analyze_invoice
+
+                    findings = None if entry.valid else engine.validate_bytes(blob, source=entry.doc_id).findings
+                    adv = analyze_invoice(blob, findings=findings, business=b)
+                    parts_html: list[str] = []
+                    if adv.explained_findings:
+                        items = "".join(
+                            f"<li><strong>{_esc(ef.rule_id or ef.severity)}</strong>: {_esc(ef.summary)}"
+                            f"<br><small>Empfehlung: {_esc(ef.issuer_action)}</small></li>"
+                            for ef in adv.explained_findings
+                        )
+                        parts_html.append(f"<h3>Verständliche Fehler-Erklärungen</h3><ul>{items}</ul>")
+                    if adv.hints:
+                        items = "".join(
+                            f"<li><strong>{_esc(h.title)}</strong> ({_esc(h.location or h.code)}): "
+                            f"{_esc(h.detail)}<br><small>Empfehlung: {_esc(h.issuer_action)}</small></li>"
+                            for h in adv.hints
+                        )
+                        parts_html.append(f"<h3>Praxis-Hinweise (ohne Einfluss auf KoSIT-Status)</h3><ul>{items}</ul>")
+                    parts_html.append(
+                        "<h3>Rückmelde-Vorlage für Rechnungssteller</h3>"
+                        "<textarea readonly rows='9' style='width:100%;font-family:monospace;font-size:.82rem;padding:.6rem'>"
+                        f"{_esc(adv.issuer_feedback)}</textarea>"
+                    )
+                    advisor_block = "<section style='margin-top:1.5rem;background:#fff;padding:1rem;border-radius:8px'>" + "".join(parts_html) + "</section>"
+                page = (
+                    _ENTRY_PAGE
+                    .replace("{{rows}}", meta + biz_rows)
+                    .replace("{{doc_id}}", _esc(entry.doc_id))
+                    .replace("{{blob_link}}", blob_link)
+                    .replace("{{advisor_block}}", advisor_block)
+                    .replace("{{home_href}}", _esc(f"{prefix}/" if prefix else "/"))
+                )
                 self._send(200, page.encode("utf-8"))
                 return
 
@@ -840,5 +875,6 @@ _ENTRY_PAGE = """<!doctype html>
 <main>
 {{blob_link}}
 <table>{{rows}}</table>
-<p><a href="/">← Übersicht</a></p>
+{{advisor_block}}
+<p><a href="{{home_href}}">← Übersicht</a></p>
 </main></body></html>"""
