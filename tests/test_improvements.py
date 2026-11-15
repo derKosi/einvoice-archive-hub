@@ -242,3 +242,84 @@ def test_cli_lazy_imports_avoid_saxonche_on_import():
     )
     assert proc.returncode == 0, proc.stderr
 
+
+def test_store_uses_sqlite_cache_without_full_index_scan(tmp_path, monkeypatch):
+    store = gobd.ArchiveStore(tmp_path / "arch")
+    xml1 = (DATA / "01.01a-INVOICE_ubl.xml").read_bytes()
+    xml2 = (DATA / "01.15a-INVOICE_ubl.xml").read_bytes()
+    xml3 = (DATA / "01.03_comprehensive_test_ubl.xml").read_bytes()
+
+    e1 = store.store(xml1, _DummyVal(True), filename="1.xml", render_view=False)
+    # Cache einmal aufbauen
+    assert len(store.list_entries()) == 1
+    assert store.cache_path.exists()
+
+    # Ab jetzt darf store() _load_entries() nicht mehr aufrufen
+    def _forbid_full_scan():
+        raise AssertionError("_load_entries() sollte bei warmem SQLite-Cache nicht laufen")
+
+    monkeypatch.setattr(store, "_load_entries", _forbid_full_scan)
+
+    # Idempotenz-Treffer über Cache
+    e1_dup = store.store(xml1, _DummyVal(True), filename="1-dup.xml", render_view=False)
+    assert e1_dup.doc_id == e1.doc_id
+
+    # Neue Einträge nutzen prev_hash aus Cache und hängen an Cache an
+    e2 = store.store(xml2, _DummyVal(True), filename="2.xml", render_view=False)
+    e3 = store.store(xml3, _DummyVal(False), filename="3.xml", render_view=False)
+    assert e2.prev_hash == e1.entry_hash
+    assert e3.prev_hash == e2.entry_hash
+
+    monkeypatch.undo()
+    ok, err = store.verify_chain(deep=True)
+    assert ok, err
+    assert len(store.list_entries()) == 3
+
+
+def test_html_renderer_thread_local_concurrent():
+    from einvoice_archive_hub.viewer import HtmlRenderer
+
+    renderer = HtmlRenderer()
+    xml_bytes = (DATA / "01.01a-INVOICE_ubl.xml").read_bytes()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        pages = list(pool.map(lambda _: renderer.render_html(xml_bytes), range(6)))
+
+    assert len(pages) == 6
+    assert all("<html" in p.lower() for p in pages)
+
+
+def test_webui_metrics_endpoint_and_auth(tmp_path):
+    import urllib.error
+
+    root = tmp_path / "arch"
+    store = gobd.ArchiveStore(root)
+    store.store((DATA / "01.01a-INVOICE_ubl.xml").read_bytes(), _DummyVal(True), filename="ok.xml", render_view=False)
+    store.store((DATA / "01.15a-INVOICE_ubl.xml").read_bytes(), _DummyVal(False), filename="bad.xml", render_view=False)
+
+    srv = build_server(str(root), "127.0.0.1", 0, token="secret-tok")
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    port = srv.server_address[1]
+    try:
+        # Ohne Token → 401
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5)
+        assert exc.value.code == 401
+
+        # Mit Token → 200 Prometheus-Text
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/metrics",
+            headers={"Authorization": "Bearer secret-tok"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            text = resp.read().decode("utf-8")
+        assert 'eah_archive_entries_total{valid="true"} 1' in text
+        assert 'eah_archive_entries_total{valid="false"} 1' in text
+        assert "eah_webhooks_pending_total 0" in text
+        assert 'eah_http_requests_total{method="GET",status="401"} 1' in text
+    finally:
+        srv.shutdown()
+        srv.server_close()
+

@@ -26,22 +26,24 @@ class HtmlRenderer:
                 "Bitte vendor-Skript ausführen: python scripts/vendor_resources.py "
                 f"(oder {resources.ENV_VAR} setzen)."
             )
-        self._lock = threading.RLock()
-        self._proc: PySaxonProcessor | None = None
-        self._cache: dict[str, object] = {}
+        self._tls = threading.local()
 
     def _saxon(self) -> PySaxonProcessor:
-        with self._lock:
-            if self._proc is None:
-                self._proc = PySaxonProcessor(license=False)
-            return self._proc
+        proc: PySaxonProcessor | None = getattr(self._tls, "proc", None)
+        if proc is None:
+            proc = PySaxonProcessor(license=False)
+            self._tls.proc = proc
+        return proc
 
     def _exe(self, name: str):
-        with self._lock:
-            if name not in self._cache:
-                xslt = self._saxon().new_xslt30_processor()
-                self._cache[name] = xslt.compile_stylesheet(stylesheet_file=str(self.vis / name))
-            return self._cache[name]
+        cache: dict[str, object] | None = getattr(self._tls, "cache", None)
+        if cache is None:
+            cache = {}
+            self._tls.cache = cache
+        if name not in cache:
+            xslt = self._saxon().new_xslt30_processor()
+            cache[name] = xslt.compile_stylesheet(stylesheet_file=str(self.vis / name))
+        return cache[name]
 
     def render_html(self, xml_bytes: bytes, lang: str = "de") -> str:
         """Rendert eine UBL- oder CII-Rechnung als vollständige HTML-Seite."""
@@ -60,24 +62,23 @@ class HtmlRenderer:
                 pass
 
         xml_text = xml_bytes.decode("utf-8")
-        with self._lock:
-            proc = self._saxon()
-            node = proc.parse_xml(xml_text=xml_text)
+        proc = self._saxon()
+        node = proc.parse_xml(xml_text=xml_text)
 
-            # Schritt 1: nach XR-Zwischenformat
-            if root_tag_ns == specs.UBL_NS_INV:
-                exe1 = self._exe("ubl-invoice-xr.xsl")
-            elif root_tag_ns == specs.UBL_NS_CN:
-                exe1 = self._exe("ubl-creditnote-xr.xsl")
-            elif root_tag_ns == specs.RSM_NS:
-                exe1 = self._exe("cii-xr.xsl")
-            else:
-                raise ValueError(f"Nicht renderbares Format: Root-NS {root_tag_ns!r}")
-            xr_xml = exe1.transform_to_string(xdm_node=node)
+        # Schritt 1: nach XR-Zwischenformat
+        if root_tag_ns == specs.UBL_NS_INV:
+            exe1 = self._exe("ubl-invoice-xr.xsl")
+        elif root_tag_ns == specs.UBL_NS_CN:
+            exe1 = self._exe("ubl-creditnote-xr.xsl")
+        elif root_tag_ns == specs.RSM_NS:
+            exe1 = self._exe("cii-xr.xsl")
+        else:
+            raise ValueError(f"Nicht renderbares Format: Root-NS {root_tag_ns!r}")
+        xr_xml = exe1.transform_to_string(xdm_node=node)
 
-            # Schritt 2: XR -> HTML (Viewer)
-            node2 = proc.parse_xml(xml_text=xr_xml)
-            exe2 = self._exe("xrechnung-html.xsl")
-            exe2.set_parameter("lang", proc.make_string_value(lang))
-            html = exe2.transform_to_string(xdm_node=node2)
-            return html
+        # Schritt 2: XR -> HTML (Viewer)
+        node2 = proc.parse_xml(xml_text=xr_xml)
+        exe2 = self._exe("xrechnung-html.xsl")
+        exe2.set_parameter("lang", proc.make_string_value(lang))
+        html = exe2.transform_to_string(xdm_node=node2)
+        return html

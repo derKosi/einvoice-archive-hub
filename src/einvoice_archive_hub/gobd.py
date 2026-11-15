@@ -509,10 +509,34 @@ class ArchiveStore:
             doc_sha = hashlib.sha256(xml_bytes).hexdigest()
             doc_id = doc_sha[:16]
 
-            # Idempotenz: identisches Dokument wird nicht doppelt abgelegt.
-            for existing in self._load_entries():
-                if existing.sha256 == doc_sha:
-                    return existing
+            # Idempotenz & prev_hash: O(1) über abgeleiteten SQLite-Cache,
+            # Fallback auf _load_entries() wenn noch kein Index/Cache existiert.
+            prev_hash = GENESIS
+            conn = self._ensure_cache()
+            if conn is not None:
+                try:
+                    row = conn.execute(
+                        "SELECT entry_json FROM entries WHERE sha256 = ? ORDER BY seq ASC LIMIT 1",
+                        (doc_sha,),
+                    ).fetchone()
+                    if row is not None:
+                        return ArchiveEntry(**json.loads(row[0]))
+                    tail = conn.execute(
+                        "SELECT entry_json FROM entries ORDER BY seq DESC LIMIT 1"
+                    ).fetchone()
+                    if tail is not None:
+                        prev_hash = str(json.loads(tail[0])["entry_hash"])
+                except (sqlite3.Error, json.JSONDecodeError, KeyError, TypeError):
+                    conn.close()
+                    conn = None
+                else:
+                    conn.close()
+            if conn is None:
+                entries = self._load_entries()
+                for existing in entries:
+                    if existing.sha256 == doc_sha:
+                        return existing
+                prev_hash = entries[-1].entry_hash if entries else GENESIS
 
             blob_path = self.blobs / f"{doc_sha}.xml"
             if not blob_path.exists():
@@ -535,9 +559,6 @@ class ArchiveStore:
                 biz["pdf_sha256"] = pdf_sha
                 biz["pdf_blob"] = f"blobs/{pdf_sha}.pdf"
                 biz["pdf_filename"] = pdf_filename or (Path(filename).stem + ".pdf")
-
-            entries = self._load_entries()
-            prev_hash = entries[-1].entry_hash if entries else GENESIS
 
             entry = ArchiveEntry(
                 doc_id=doc_id,
@@ -593,7 +614,53 @@ class ArchiveStore:
 
             entry.entry_hash = entry.compute_hash()
             self._append_entry(entry)
+            self._append_to_cache(entry)
             return entry
+
+    def _append_to_cache(self, entry: ArchiveEntry) -> None:
+        """Hängt einen einzelnen Eintrag best-effort an index.cache.sqlite an."""
+        if not self.cache_path.exists() or not self.index_path.exists():
+            return
+        try:
+            st = self.index_path.stat()
+            conn = sqlite3.connect(str(self.cache_path), timeout=5.0)
+            try:
+                max_seq = conn.execute("SELECT COALESCE(MAX(seq), -1) FROM entries").fetchone()[0]
+                b = entry.business or {}
+                total_raw = b.get("total_amount")
+                try:
+                    total_val: float | None = float(total_raw) if total_raw is not None else None
+                except (TypeError, ValueError):
+                    total_val = None
+                with conn:
+                    conn.execute(
+                        "INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            int(max_seq) + 1,
+                            entry.doc_id,
+                            entry.sha256,
+                            1 if entry.valid else 0,
+                            str(b.get("buyer_name") or ""),
+                            str(b.get("supplier_name") or ""),
+                            str(b.get("currency") or ""),
+                            total_val,
+                            str(b.get("issue_date") or ""),
+                            json.dumps(asdict(entry), ensure_ascii=False),
+                        ),
+                    )
+                    conn.execute("DELETE FROM meta")
+                    conn.executemany(
+                        "INSERT INTO meta (key, value) VALUES (?, ?)",
+                        [
+                            ("cache_version", CACHE_VERSION),
+                            ("index_mtime_ns", str(st.st_mtime_ns)),
+                            ("index_size", str(st.st_size)),
+                        ],
+                    )
+            finally:
+                conn.close()
+        except (OSError, sqlite3.Error):
+            pass
 
     # ---------- Abfragen & Abgeleiteter SQLite-Suchindex ----------
 

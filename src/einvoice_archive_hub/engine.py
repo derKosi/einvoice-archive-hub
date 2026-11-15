@@ -64,15 +64,26 @@ class ValidationEngine:
                 "Bitte vendor-Skript ausführen: python scripts/vendor_resources.py "
                 f"(oder {resources.ENV_VAR} setzen)."
             )
-        self._lock = threading.RLock()
+        self._xsd_lock = threading.Lock()
         self._xsd_cache: dict[str, etree.XMLSchema] = {}
-        self._saxon: PySaxonProcessor | None = None
-        self._xslt_cache: dict[str, object] = {}
+        self._tls = threading.local()
+
+    @property
+    def _saxon(self) -> PySaxonProcessor | None:
+        return getattr(self._tls, "saxon", None)
+
+    @property
+    def _xslt_cache(self) -> dict[str, object]:
+        cache: dict[str, object] | None = getattr(self._tls, "xslt_cache", None)
+        if cache is None:
+            cache = {}
+            self._tls.xslt_cache = cache
+        return cache
 
     # ---------- XSD ----------
 
     def _xsd(self, rel_path: str) -> etree.XMLSchema:
-        with self._lock:
+        with self._xsd_lock:
             if rel_path not in self._xsd_cache:
                 doc = etree.parse(str(self.base_dir / rel_path))
                 self._xsd_cache[rel_path] = etree.XMLSchema(doc)
@@ -81,18 +92,22 @@ class ValidationEngine:
     # ---------- Schematron ----------
 
     def _saxon_processor(self) -> PySaxonProcessor:
-        with self._lock:
-            if self._saxon is None:
-                self._saxon = PySaxonProcessor(license=False)
-            return self._saxon
+        proc: PySaxonProcessor | None = getattr(self._tls, "saxon", None)
+        if proc is None:
+            proc = PySaxonProcessor(license=False)
+            self._tls.saxon = proc
+        return proc
 
     def _xslt_executable(self, rel_path: str):
-        with self._lock:
-            if rel_path not in self._xslt_cache:
-                xslt = self._saxon_processor().new_xslt30_processor()
-                abs_path = str(self.base_dir / rel_path)
-                self._xslt_cache[rel_path] = xslt.compile_stylesheet(stylesheet_file=abs_path)
-            return self._xslt_cache[rel_path]
+        cache: dict[str, object] | None = getattr(self._tls, "xslt_cache", None)
+        if cache is None:
+            cache = {}
+            self._tls.xslt_cache = cache
+        if rel_path not in cache:
+            xslt = self._saxon_processor().new_xslt30_processor()
+            abs_path = str(self.base_dir / rel_path)
+            cache[rel_path] = xslt.compile_stylesheet(stylesheet_file=abs_path)
+        return cache[rel_path]
 
     # ---------- Routing ----------
 
@@ -169,26 +184,24 @@ class ValidationEngine:
             findings.append(Finding("fatal", "xsd", f"XSD-Fehler: {exc}", scenario=scenario.name))
 
         # 2) Schematron(s) via SaxonC — das Dokument wird EINMAL für alle
-        # Schematron-Läufe geparst (kompilierte Stylesheets kommen aus dem
-        # Cache; siehe _xslt_executable/_saxon_processor). Lock schützt
-        # PySaxonProcessor bei parallelen HTTP-Threads (ThreadingHTTPServer).
-        with self._lock:
+        # Schematron-Läufe geparst (kompilierte Stylesheets und Processor
+        # liegen pro Thread in threading.local() für echte Parallelität).
+        try:
+            node = self._saxon_processor().parse_xml(xml_text=xml_bytes.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            node = None
+            findings.append(Finding("fatal", "system", f"XML für SaxonC nicht parsbar: {exc}", scenario=scenario.name))
+        for sch_rel in scenario.schematrons:
+            if node is None:
+                break
             try:
-                node = self._saxon_processor().parse_xml(xml_text=xml_bytes.decode("utf-8"))
+                exe = self._xslt_executable(sch_rel)
+                svrl = exe.transform_to_string(xdm_node=node)
+                findings.extend(self._parse_svrl(svrl, scenario.name))
             except Exception as exc:  # noqa: BLE001
-                node = None
-                findings.append(Finding("fatal", "system", f"XML für SaxonC nicht parsbar: {exc}", scenario=scenario.name))
-            for sch_rel in scenario.schematrons:
-                if node is None:
-                    break
-                try:
-                    exe = self._xslt_executable(sch_rel)
-                    svrl = exe.transform_to_string(xdm_node=node)
-                    findings.extend(self._parse_svrl(svrl, scenario.name))
-                except Exception as exc:  # noqa: BLE001
-                    findings.append(
-                        Finding("fatal", "system", f"Schematron-Lauf fehlgeschlagen ({sch_rel}): {exc}", scenario=scenario.name)
-                    )
+                findings.append(
+                    Finding("fatal", "system", f"Schematron-Lauf fehlgeschlagen ({sch_rel}): {exc}", scenario=scenario.name)
+                )
 
         errors = [f for f in findings if f.severity in ("error", "fatal")]
         return ValidationResult(

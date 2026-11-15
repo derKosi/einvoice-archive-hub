@@ -109,6 +109,8 @@ def build_server(
 
     log_path = store.root / ACCESS_LOG_NAME
     log_lock = threading.Lock()
+    metrics_lock = threading.Lock()
+    http_requests: dict[tuple[str, int], int] = {}
 
     def _write_access_log(method: str, path: str, status: int,
                           bytes_out: int, remote: str, authed: bool) -> None:
@@ -145,6 +147,9 @@ def build_server(
 
         def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8",
                   extra_headers: dict | None = None):
+            with metrics_lock:
+                key = (self.command or "UNKNOWN", code)
+                http_requests[key] = http_requests.get(key, 0) + 1
             # Access-Log VOR dem Response-Senden: Sobald der Client die
             # Antwort liest, ist der Eintrag sicher geflusht.
             _write_access_log(
@@ -255,6 +260,32 @@ def build_server(
             self._authed = bool(token)
             parts = u.path.strip("/").split("/")
             qs = parse_qs(u.query)
+
+            if u.path == "/metrics":
+                from .webhooks import pending_deliveries
+
+                entries = store.list_entries()
+                valid_count = sum(1 for e in entries if e.valid)
+                invalid_count = len(entries) - valid_count
+                pending_wh = len(pending_deliveries(root))
+                with metrics_lock:
+                    req_snapshot = sorted(http_requests.items())
+                lines = [
+                    "# HELP eah_archive_entries_total Number of archived invoices in the store.",
+                    "# TYPE eah_archive_entries_total gauge",
+                    f'eah_archive_entries_total{{valid="true"}} {valid_count}',
+                    f'eah_archive_entries_total{{valid="false"}} {invalid_count}',
+                    "# HELP eah_webhooks_pending_total Number of pending webhook deliveries.",
+                    "# TYPE eah_webhooks_pending_total gauge",
+                    f"eah_webhooks_pending_total {pending_wh}",
+                    "# HELP eah_http_requests_total Total HTTP responses sent by method and status.",
+                    "# TYPE eah_http_requests_total counter",
+                ]
+                for (method, status), count in req_snapshot:
+                    lines.append(f'eah_http_requests_total{{method="{method}",status="{status}"}} {count}')
+                body = ("\n".join(lines) + "\n").encode("utf-8")
+                self._send(200, body, "text/plain; version=0.0.4; charset=utf-8")
+                return
 
             if u.path in ("", "/"):
                 f = self._filters(qs)
