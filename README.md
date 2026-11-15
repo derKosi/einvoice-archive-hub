@@ -24,8 +24,10 @@ Rechnung.
 | **GoBD-Archiv-Store** | Content-addressed Blobs (SHA-256), append-only JSONL-Index, **Tamper-evidente Hash-Chain** (Genesis → jeder Eintrag verknüpft den vorherigen), idempotente Aufnahme |
 | **Struktur-Index** | Extraktion von BT-Kernfeldern aus UBL *und* UN/CEFACT CII (Nummer, Datum, Lieferant, Käufer, Leitweg-ID, Netto/USt/Brutto, Währung) → abfragbar & aggregierbar |
 | **Viewer** | Offizieller KoSIT XRechnung-Viewer (Apache-2.0) als eingebettete HTML-Ansicht jedes archivierten Dokuments |
-| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/audit/vdoku/export-z7/export-datev`, `webhooks replay`, `license install/status/show`, `serve` |
-| **Web-UI** | Stdlib-Server: Übersicht mit Suche/Datums-/Statusfiltern, Upload-Formular (XML & ZUGFeRD-PDF), Detailseiten, Empty/Error-States; optionale Bearer-Auth (`--token`/`EAH_TOKEN`), Body-Limit 25 MB, opt-in Access-Log |
+| **CLI** (`eah`) | `validate`, `archive put/list/verify/query/explain/audit/vdoku/export-z7/export-datev/ers`, `watch`, `tenants`, `webhooks replay`, `license install/status/show`, `serve` |
+| **Advisor & Klartext-Erklärung** | `advisor.py` / `eah archive explain <doc_id>` + Detailseite `/entry/<doc_id>`: übersetzt technische Findings, erkennt Praxisfallstricke (z. B. fehlende Positionsbeträge, mehrere Skonti) und erzeugt eine Rückmelde-Vorlage für den Rechnungssteller |
+| **Web-UI & Betrieb** | Multithreaded Stdlib-Server (`ThreadingHTTPServer`): Suche/Datums-/Statusfilter, Upload-Formular (XML & ZUGFeRD-PDF), Detailseiten, dynamisches Multi-Tenant-Routing (`/t/<tenant>/…`), Prometheus `/metrics`, `--log-format json`, `--async-webhooks`, optionale Bearer-Auth (`--token`/`EAH_TOKEN`), Body-Limit 25 MB |
+| **Integrationen & Demos** | `examples/`: GitHub Actions CI/CD-Gate, `curl`, Node.js (`>=18`), Go, PHP sowie `.NET`-Bindings (`dotnet/`, `docs/dotnet-integration.md`) |
 | **Z7/GDPdU-Export** | `eah … export-z7`: index.xml (dokumentierte Felder, Encoding, Trennzeichen) + rechnungen.csv + Original-XML-Belege + SHA256SUMS + chain-report |
 | **DATEV-Weiterleitung** | `eah … export-datev`: Bundle valider Belege (Original-XML + Manifest + Prüfsummen) für die Kanzlei; opt-in `--push` an DATEV accounting:documents — siehe Abschnitt „DATEV (accounting:documents)" |
 | **Webhooks** | Bei erfolgreichem Ingest (CLI `put` & `POST /api/ingest`) POST an konfigurierte Ziele — HMAC-SHA256-signiert, fail-open, Konfiguration je (Mandanten-)Root: siehe Abschnitt „Webhooks“ |
@@ -359,5 +361,19 @@ Ursprungsprojekte — Details in `NOTICE.md`.
 
 ## Status
 
-v0.5.0 — + Lizenzierung (Ed25519-Lizenzdateien, `eah license …`, Evaluationsmodus, nicht-brickend, `docs/licensing.md`), On-Prem-Paket (`docker-compose.yml` + `.env.example`); API-Härtung (optionale Bearer-Auth, Body-Limit 25 MB, opt-in Access-Log), PDF-Retention über alle Ingest-Pfade, tolerantes Laden/Quarantäne, `verify --deep`; TSA-Signaturprüfung (CMS gegen im Token enthaltenes Zertifikat, HTTPS-Default); Multi-Tenant + Webhooks (HMAC-SHA256); Bulk 6.800–7.200 Belege/min (`docs/benchmark-results.md`).
-Nächste Schritte: `ROADMAP.md`.
+v0.5.0 — Alle Kernbausteine bis v1.0 sind umgesetzt (296 `pytest`-Tests grün): XML-native KoSIT-Validierung ohne Java (~6.800–7.200 Belege/min, `docs/benchmark-results.md`), append-only GoBD-Store mit SQLite-Read-Cache (`index.cache.sqlite`), ZUGFeRD-Ingest, RFC-3161-TSA inkl. OCSP/CRL, TR-ESOR-inspirierte Evidence Records inkl. externem Head-Anchoring (`--anchor-file`/`--anchor-webhook`), Z7/GDPdU- & DATEV-Export, IMAP-Watch (Polling & IDLE), Multi-Tenant-Web-UI, Prometheus `/metrics`, JSON-Logging, Advisor/Klartext-Erklärungen (`eah archive explain`), Ed25519-Lizenzierung (`docs/licensing.md`) sowie Docker-Compose-Paket (`docs/deploy-docker.md`).
+
+### Dokumentation, Beispiele & Blog
+
+- **Landing-Page:** `docs/index.html` (statische Übersicht ohne externe Abhängigkeiten)
+- **Blog-Writeups (4 Sprachen):** `docs/blog/de.md`, `docs/blog/de-einfach.md`, `docs/blog/en.md`, `docs/blog/en-simple.md`
+- **CI/CD & Sprachbeispiele:** `examples/README.md` (GitHub Actions, `curl`, Node.js, Go, PHP) und `.NET` (`docs/dotnet-integration.md`)
+
+### Ausblick (nach v1.0)
+
+- **E2E-Integrationstests für `examples/`:** Automatisierte CI-Prüfung der Node-/Go-/PHP-/`curl`-Clients gegen einen laufenden `eah serve`-Container
+- **Erweiterte API & Batch-Ingest:** Synchronisierte `openapi.json` für alle neueren Endpunkte (`/metrics`, `/t/<tenant>/…`, Explain/Advisor) sowie optionaler Batch-Ingest-Endpunkt
+- **Prüfbericht als PDF/A:** Optionaler maschinell + visuell archivierbarer Validierungs-/Übergabebericht neben dem Original-XML
+- **TR-ESOR-Vertiefung:** Optionale vollständige RFC-4998-/TR-ESOR-LZA-Ausbaustufen gemäß `docs/tr-esor-roadmap.md` (Optionen B/C)
+
+Details und Historie: `ROADMAP.md`.

@@ -36,3 +36,10 @@
 - [x] Python-SDK + OpenAPI-Spec der Web-API (v0.3 ausgeliefert: client.py, openapi.json)
 - [x] On-Prem-Paketierung (Docker Compose + `.env.example`), Lizenzschlüssel (Ed25519-signierte Lizenzdateien, offline prüfbar; Evaluationsmodus ohne Lizenz; bewusst nicht-brickend — nur Mandanten-Neuanlage wird begrenzt, siehe docs/licensing.md)
 - [x] Performance: SaxonC-Pooling (Processor + kompilierte XSLTs pro Engine gecacht, Dokument wird einmal statt je Schematron geparst) — Bulk 6.800–7.200 Belege/min, siehe docs/benchmark-results.md
+- [x] Betrieb, Advisor & Integrationen: `ThreadingHTTPServer`, SQLite-Read-Cache (`index.cache.sqlite`), `/metrics`, `--log-format json`, dynamisches `/t/<tenant>/…`-Routing, IMAP `IDLE`, externes ERS-Anchoring, `advisor.py` (`eah archive explain`), `examples/` (CI/CD, Node, Go, PHP, curl), Hero-Page (`docs/index.html`) & 4-sprachige Blog-Writeups (`docs/blog/`)
+
+## Ausblick (Post-v1.0)
+- [ ] **E2E-Tests für `examples/` in CI:** Node-, Go-, PHP- und `curl`-Beispiele automatisiert gegen `eah serve` testen
+- [ ] **Erweiterte OpenAPI-Spec & Batch-Ingest:** `openapi.json` um Multi-Tenant-, `/metrics`- und Advisor-Endpunkte erweitern; optionalen Batch-Ingest-Endpunkt prüfen
+- [ ] **PDF/A-Prüfbericht:** Optionaler visuell archivierbarer Validierungsbericht zusätzlich zum Original-XML
+- [ ] **TR-ESOR-Ausbaustufen (Optionen B/C):** Vollständige RFC-4998-/TR-ESOR-Konformität bei Bedarf nachziehen (`docs/tr-esor-roadmap.md`)
